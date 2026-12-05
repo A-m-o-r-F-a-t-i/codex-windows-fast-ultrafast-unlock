@@ -1,0 +1,67 @@
+# codex-windows-fast-ultrafast-unlock
+
+在 Windows Microsoft Store 版 ChatGPT / Codex 桌面端（`26.1123+`）下，配合自定义中转 + API Key 使用时，默认界面不显示 **Fast**（`priority`）和 **Ultrafast**（`ultrafast`）档位，请求也不会带上对应 `service_tier`。
+
+这个脚本在不登录 ChatGPT 账号、不改 `WindowsApps` 原包、不重新签名的前提下，通过 NTFS 目录联接（Junction）和硬链接生成一份只占用约 400 MB 额外空间的副本（原包约 1.65 GB），解锁前端/后端的档位限制，并创建一个支持 Store 更新后自动重打补丁的桌面快捷方式。
+
+## 环境要求
+
+- Windows 10 / 11，已安装 Microsoft Store 版 `OpenAI.Codex`（`26.1123+`）
+- Python 3.11+
+- Node.js（仅运行抓包验证脚本时需要）
+
+## 使用方法
+
+### 1. 预检（不写入文件）
+
+```powershell
+python .\scripts\patch_codex_store.py --dry-run
+```
+
+如果 Microsoft Store 刚推了大版本更新导致预检失败，说明 `webview.asar` 或 `app.asar` 里的模块名变了，先确认补丁点再执行。
+
+### 2. 生成补丁副本与快捷方式
+
+```powershell
+python .\scripts\patch_codex_store.py
+```
+
+默认输出到 `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched`，并在桌面创建 `ChatGPT Codex (Patched).lnk`。之后通过该快捷方式启动即可；如果 Store 更新了原版应用，启动器会自动重打补丁再拉起应用。
+
+如需完整复制文件（不使用 Junction/HardLink），可加 `--copy-all`。
+
+### 3. 修改 `~/.codex/config.toml`
+
+先备份原有配置，再确认包含以下字段（按实际使用的 `model_provider` 名称修改）：
+
+```toml
+model_catalog_json = "C:\\Users\\<你的用户名>\\.codex\\models_catalog_ultrafast.json"
+
+[model_providers.<active_provider>]
+requires_openai_auth = false
+http_headers = { "x-openai-actor-authorization" = "codex-unlock" }
+
+[features]
+fast_mode = true
+ultrafast_mode = true
+```
+
+### 4. 验证请求载荷
+
+```powershell
+node .\scripts\verify_wire_tiers.js
+```
+
+脚本会起一个本地转发代理，依次用 `priority` 和 `ultrafast` 调用 `codex.exe exec`，打印实际发出的 `service_tier` 以及上游返回的 `service_tier`。
+
+## 卸载 / 回滚
+
+1. 关闭运行中的 `ChatGPT.exe`。
+2. 用脚本内置函数删除副本目录（直接 `Remove-Item` 某些情况下可能误随 Junction 遍历，用脚本删更稳妥）：
+
+```powershell
+python -c "import sys; sys.path.insert(0, r'.\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
+```
+
+3. 删除桌面快捷方式 `ChatGPT Codex (Patched).lnk`、`%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log` 和 `~/.codex/models_catalog_ultrafast.json`。
+4. 恢复备份的 `~/.codex/config.toml`。原版 Store 安装包全程未被修改。

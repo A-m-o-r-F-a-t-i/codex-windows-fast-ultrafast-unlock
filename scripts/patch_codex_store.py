@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+r"""
+Standalone space-saving & auto-syncing patcher for Windows Microsoft Store ChatGPT / Codex
+(split app.asar + webview.asar, tested on OpenAI.Codex 26.1123.13983.0).
+
+Key properties:
+- Never modifies C:\Program Files\WindowsApps\OpenAI.Codex_* (official Store signature stays intact).
+- Never writes or retains ChatGPT credentials (auth.json is never touched).
+- Space-saving link mode (default):
+  - Directory Junctions (mklink /J, 0 bytes, no admin) for untouched subdirectories
+    (locales, plugins, cua_node, app.asar.unpacked, skills, native, etc.).
+  - NTFS HardLinks (os.link, 0 bytes, no admin) for untouched files (chrome.dll, codex.exe, etc.).
+  - Only the 3 patched files (ChatGPT.exe, resources\app.asar, resources\webview.asar) occupy
+    new disk space (~387 MB instead of ~1.65 GB, saving ~1.26 GB).
+- Auto-sync launcher mode (--launch):
+  - Checks Store package version via Windows registry in ~3 ms.
+  - If unchanged, immediately launches ChatGPT-Codex-Patched\ChatGPT.exe.
+  - If Microsoft Store updated to a newer package, validates patch signatures first (fail-closed),
+    rebuilds junctions/hardlinks + patches the 3 files + refreshes models_catalog_ultrafast.json
+    in ~2 seconds, then launches the updated patched app.
+
+Usage:
+    python patch_codex_store.py --dry-run
+    python patch_codex_store.py              # Build/rebuild link-mode patched copy & shortcut
+    python patch_codex_store.py --copy-all   # Full copy fallback instead of Junction+HardLink
+    pythonw patch_codex_store.py --launch    # Auto-sync if Store updated, then launch app
+"""
+
+import argparse
+import ctypes
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import winreg
+import xml.etree.ElementTree as ET
+
+BLOCK_SIZE = 4 * 1024 * 1024
+IDENT = r"[a-zA-Z_$][a-zA-Z0-9_$]*"
+STORE_PREFIXES = ("OpenAI.Codex_", "OpenAI.ChatGPT_")
+STORE_PACKAGE_NAMES = ("OpenAI.Codex", "OpenAI.ChatGPT")
+DST_ROOT = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-Patched")
+SYNC_META_FILE = ".store-sync.json"
+SYNC_LOG_PATH = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-Patched-sync.log")
+CATALOG_OUT = os.path.join(os.environ["USERPROFILE"], ".codex", "models_catalog_ultrafast.json")
+
+
+def _version_tuple(pkg_full_name: str):
+    m = re.search(r"_(\d+\.\d+\.\d+\.\d+)_", pkg_full_name)
+    if not m:
+        return (0, 0, 0, 0)
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
+def detect_store_package(explicit_root=None):
+    """Return (package_full_name, store_root) using fast winreg lookup with PowerShell fallback."""
+    if explicit_root:
+        if not os.path.isdir(explicit_root):
+            raise RuntimeError(f"Store root not found: {explicit_root}")
+        return os.path.basename(explicit_root.rstrip("\\/")), explicit_root
+
+    candidates = []
+    for hive, sub in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"),
+    ):
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                idx = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if any(name.startswith(p) for p in STORE_PREFIXES):
+                        try:
+                            with winreg.OpenKey(k, name) as sk:
+                                root, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
+                            if root and os.path.isdir(root):
+                                candidates.append((name, root))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    if candidates:
+        candidates.sort(key=lambda item: _version_tuple(item[0]), reverse=True)
+        return candidates[0]
+
+    # PowerShell fallback
+    for pkg_name in STORE_PACKAGE_NAMES:
+        ps = (
+            f"$p = Get-AppxPackage '{pkg_name}' | Select-Object -First 1; "
+            "if ($p) { Write-Output ($p.PackageFullName + '|' + $p.InstallLocation) }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        line = res.stdout.strip()
+        if "|" in line:
+            pkg_full, loc = line.split("|", 1)
+            if os.path.isdir(loc):
+                return pkg_full, loc
+
+    raise RuntimeError("Could not locate Microsoft Store OpenAI.Codex / OpenAI.ChatGPT package.")
+
+
+def resolve_app_dir(store_root: str):
+    manifest = os.path.join(store_root, "AppxManifest.xml")
+    if os.path.isfile(manifest):
+        tree = ET.parse(manifest)
+        for el in tree.getroot().iter():
+            if el.tag.rsplit("}", 1)[-1] == "Application" and el.attrib.get("Executable"):
+                exe_rel = el.attrib["Executable"].replace("/", os.sep)
+                exe_abs = os.path.join(store_root, os.path.normpath(exe_rel))
+                app_dir = os.path.dirname(exe_abs)
+                if os.path.isfile(os.path.join(app_dir, "resources", "app.asar")):
+                    return app_dir, os.path.basename(exe_abs)
+    fallback = os.path.join(store_root, "app")
+    for name in ("ChatGPT.exe", "Codex.exe"):
+        if os.path.isfile(os.path.join(fallback, name)):
+            return fallback, name
+    raise RuntimeError(f"Unable to resolve app directory under: {store_root}")
+
+
+def _is_reparse_point(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def safe_remove_patched_dir(path: str):
+    """Remove patched dir while unlinking NTFS junctions safely without traversing into WindowsApps."""
+    if not os.path.exists(path):
+        return
+    # Walk bottom-up manually, never descending into reparse points (junctions/symlinks)
+    def _clean(dir_path: str):
+        for entry in os.scandir(dir_path):
+            p = entry.path
+            if _is_reparse_point(p):
+                if entry.is_dir(follow_symlinks=False):
+                    os.rmdir(p)  # removes ONLY the junction point, never target contents
+                else:
+                    os.unlink(p)
+            elif entry.is_dir(follow_symlinks=False):
+                _clean(p)
+                os.rmdir(p)
+            else:
+                try:
+                    os.unlink(p)
+                except PermissionError:
+                    os.chmod(p, stat.S_IWRITE)
+                    os.unlink(p)
+
+    _clean(path)
+    os.rmdir(path)
+
+
+def create_junction(dst_dir: str, target_dir: str):
+    res = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", dst_dir, target_dir],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"mklink /J failed for {dst_dir} -> {target_dir}: {res.stdout} {res.stderr}")
+
+
+def link_or_copy_file(src_file: str, dst_file: str, link_mode: bool) -> str:
+    if link_mode:
+        try:
+            os.link(src_file, dst_file)
+            return "hardlink"
+        except OSError:
+            pass
+    shutil.copy2(src_file, dst_file)
+    return "copy"
+
+
+def compute_file_integrity(data: bytes, block_size: int = BLOCK_SIZE) -> dict:
+    file_hash = hashlib.sha256(data).hexdigest()
+    blocks = (
+        [hashlib.sha256(b"").hexdigest()]
+        if len(data) == 0
+        else [hashlib.sha256(data[i : i + block_size]).hexdigest() for i in range(0, len(data), block_size)]
+    )
+    return {"algorithm": "SHA256", "hash": file_hash, "blockSize": block_size, "blocks": blocks}
+
+
+def read_asar_header(asar_path: str):
+    with open(asar_path, "rb") as f:
+        size_pickle = f.read(8)
+        hdr_size = struct.unpack_from("<I", size_pickle, 4)[0]
+        hdr_pickle = f.read(hdr_size)
+        str_size = struct.unpack_from("<I", hdr_pickle, 4)[0]
+        raw_json = hdr_pickle[8 : 8 + str_size]
+        hdr = json.loads(raw_json.decode("utf-8"))
+        hdr_hash = hashlib.sha256(raw_json).hexdigest()
+    return hdr, 8 + hdr_size, hdr_hash
+
+
+def _js_block_end(content: str, opening_brace: int):
+    depth = 0
+    in_str = None
+    escape = False
+    i = opening_brace
+    n = len(content)
+    while i < n:
+        ch = content[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return None
+
+
+def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
+    modified = text
+
+    if "serviceTierAccess" in modified:
+        rx_ui = re.compile(
+            rf'(?P<flag>{IDENT})=(?P<account>{IDENT})\?\.authMethod==="chatgpt"'
+            rf'(?P<allow>(?:\|\|(?P=account)\?\.authMethod==="(?:personalAccessToken|amazonBedrock)")*),'
+            rf'(?P<method>{IDENT})=(?P=account)\?\.authMethod\?\?null'
+        )
+        m = rx_ui.search(modified)
+        if m:
+            acc = m.group("account")
+            repl = (
+                f'{m.group("flag")}={acc}?.authMethod==="apikey"||'
+                f'{acc}?.authMethod==="chatgpt"{m.group("allow") or ""}||'
+                f'{acc}?.authMethod==null&&{acc}?.requiresAuth===!1,'
+                f'{m.group("method")}={acc}?.authMethod??null'
+            )
+            modified = modified[: m.start()] + repl + modified[m.end() :]
+            stats["webview_fast_ui"].append(rel_path)
+
+    if "Failed to read service tier" in modified:
+        rx_req = re.compile(
+            rf'if\("chatgpt"!==(?P<method>{IDENT})'
+            rf'(?P<allow>(?:&&"(?:personalAccessToken|amazonBedrock)"!==(?:\1))*)\)return[ \t]*(?P<denied>!1|null);'
+        )
+        m = rx_req.search(modified)
+        if m:
+            method = m.group("method")
+            repl = f'if("chatgpt"!=={method}&&"apikey"!=={method}{m.group("allow")})return {m.group("denied")};'
+            modified = modified[: m.start()] + repl + modified[m.end() :]
+            stats["webview_fast_req"].append(rel_path)
+
+        rm = re.search(r"(?P<module>mGK9)(?:\([^)]*\)|:\s*\(?function\([^)]*\))\{", modified)
+        sm = re.search(
+            r"(?P<module>PAzX)(?:\((?P<args1>[^)]*)\)|:\s*\(?function\((?P<args2>[^)]*)\))\{",
+            modified,
+        )
+        if rm and sm:
+            r_end = _js_block_end(modified, rm.end() - 1)
+            s_end = _js_block_end(modified, sm.end() - 1)
+            if r_end is not None and s_end is not None:
+                r_body = modified[rm.end() : r_end]
+                s_body = modified[sm.end() : s_end]
+                r_sig = re.search(
+                    rf"(?P<alias>\bs):async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{",
+                    r_body,
+                )
+                r_null = re.search(
+                    rf"var (?P<account>{IDENT})=(?P<response>{IDENT})\.account;if\(null==(?P=account)\)return null;",
+                    r_body,
+                )
+                sm_args = sm.group("args1") or sm.group("args2")
+                loader = sm_args.split(",")[-1].strip()
+                imp = re.search(
+                    rf'(?P<alias>{IDENT})={re.escape(loader)}\("mGK9"\)',
+                    modified[sm.start() : s_end],
+                )
+                if r_sig and r_null and imp:
+                    alias = imp.group("alias")
+                    calls = list(
+                        re.finditer(
+                            rf"\(0,{re.escape(alias)}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+                            s_body,
+                        )
+                    )
+                    if len(calls) == 1:
+                        allow = "__codexAllowCustomProvider"
+                        resp = r_null.group("response")
+                        acc = r_null.group("account")
+                        edits = [
+                            (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
+                            (
+                                rm.end() + r_null.start(),
+                                rm.end() + r_null.end(),
+                                f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
+                            ),
+                            (sm.end() + calls[0].end() - 1, sm.end() + calls[0].end() - 1, ",!0"),
+                        ]
+                        for s_i, e_i, rep_s in sorted(edits, reverse=True):
+                            modified = modified[:s_i] + rep_s + modified[e_i:]
+                        stats["webview_fast_custom"].append(rel_path)
+
+    if "readServiceTier(" in modified:
+        rx_saved = re.compile(
+            rf'return (?P<resp>{IDENT})\.account\?\.type==="chatgpt"\|\|(?P=resp)\.account\?\.type==="amazonBedrock"(?=\}})'
+        )
+        m = rx_saved.search(modified)
+        if m:
+            resp = m.group("resp")
+            repl = (
+                f'{m.group(0)}||{resp}.account?.type==="apiKey"||'
+                f'{resp}.account==null&&{resp}.requiresOpenaiAuth===!1'
+            )
+            modified = modified[: m.start()] + repl + modified[m.end() :]
+            stats["webview_saved_st"].append(rel_path)
+
+        rx_exec = re.compile(
+            rf'let\{{account:(?P<acc>{IDENT})\}}=await (?P<client>{IDENT})\.getAccount\(\{{priority:"critical"\}}\);'
+            rf'return (?P=acc)\?\.type==="chatgpt"\|\|(?P=acc)\?\.type==="amazonBedrock"\?(?P<expr>{IDENT}\.serviceTier):null'
+        )
+        m2 = rx_exec.search(modified)
+        if m2:
+            acc, client, expr = m2.group("acc"), m2.group("client"), m2.group("expr")
+            repl = (
+                f'let {acc}=await {client}.getAccount({{priority:"critical"}});'
+                f'return {acc}.account?.type==="chatgpt"||{acc}.account?.type==="amazonBedrock"||'
+                f'{acc}.account?.type==="apiKey"||{acc}.account==null&&{acc}.requiresOpenaiAuth===!1?{expr}:null'
+            )
+            modified = modified[: m2.start()] + repl + modified[m2.end() :]
+            stats["webview_exec_st"].append(rel_path)
+
+    return modified
+
+
+def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
+    modified = text
+    if rel_path.endswith("app-server-host.js"):
+        rx_saved = re.compile(
+            rf'return (?P<resp>{IDENT})\.account\?\.type==="chatgpt"\|\|(?P=resp)\.account\?\.type==="amazonBedrock"(?=\}})'
+        )
+        m = rx_saved.search(modified)
+        if m:
+            resp = m.group("resp")
+            repl = (
+                f'{m.group(0)}||{resp}.account?.type==="apiKey"||'
+                f'{resp}.account==null&&{resp}.requiresOpenaiAuth===!1'
+            )
+            modified = modified[: m.start()] + repl + modified[m.end() :]
+            stats["app_saved_st"].append(rel_path)
+
+        rx_exec = re.compile(
+            rf'let\{{account:(?P<acc>{IDENT})\}}=await (?P<client>{IDENT})\.getAccount\(\{{priority:"critical"\}}\);'
+            rf'return (?P=acc)\?\.type==="chatgpt"\|\|(?P=acc)\?\.type==="amazonBedrock"\?(?P<expr>{IDENT}\.serviceTier):null'
+        )
+        m2 = rx_exec.search(modified)
+        if m2:
+            acc, client, expr = m2.group("acc"), m2.group("client"), m2.group("expr")
+            repl = (
+                f'let {acc}=await {client}.getAccount({{priority:"critical"}});'
+                f'return {acc}.account?.type==="chatgpt"||{acc}.account?.type==="amazonBedrock"||'
+                f'{acc}.account?.type==="apiKey"||{acc}.account==null&&{acc}.requiresOpenaiAuth===!1?{expr}:null'
+            )
+            modified = modified[: m2.start()] + repl + modified[m2.end() :]
+            stats["app_exec_st"].append(rel_path)
+    return modified
+
+
+def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False, drop_files=None, patch_json_cache=None):
+    """Stream directly from read-only Store ASAR into dst_asar, patching matched JS & integrity."""
+    drop_files = set(drop_files or [])
+    hdr, data_base, old_hash = read_asar_header(src_asar)
+    replacements = {}
+
+    with open(src_asar, "rb") as src_f:
+        def scan(node, prefix=""):
+            for k, v in list(node.get("files", {}).items()):
+                p = f"{prefix}/{k}" if prefix else k
+                if p in drop_files:
+                    if not dry_run:
+                        del node["files"][k]
+                    continue
+                if "files" in v:
+                    scan(v, p)
+                elif not v.get("unpacked") and "link" not in v and p.endswith(".js"):
+                    src_f.seek(data_base + int(v["offset"]))
+                    raw = src_f.read(int(v["size"]))
+                    if any(
+                        tok in raw
+                        for tok in (
+                            b"serviceTierAccess",
+                            b"Failed to read service tier",
+                            b"readServiceTier(",
+                        )
+                    ):
+                        txt = raw.decode("utf-8")
+                        new_txt = transform_fn(p, txt)
+                        if new_txt != txt:
+                            replacements[p] = new_txt.encode("utf-8")
+
+        scan(hdr)
+        if dry_run:
+            return old_hash, old_hash, len(replacements)
+
+        if patch_json_cache and ".owl-cjs-cache.json" in hdr.get("files", {}):
+            v = hdr["files"][".owl-cjs-cache.json"]
+            src_f.seek(data_base + int(v["offset"]))
+            cache_obj = json.loads(src_f.read(int(v["size"])).decode("utf-8"))
+            changed_cache = False
+            for k in list(patch_json_cache):
+                if k in cache_obj:
+                    del cache_obj[k]
+                    changed_cache = True
+            if changed_cache:
+                replacements[".owl-cjs-cache.json"] = json.dumps(
+                    cache_obj, separators=(",", ":")
+                ).encode("utf-8")
+
+        write_plan = []
+        cur_offset = 0
+
+        def layout(node, prefix=""):
+            nonlocal cur_offset
+            for k, v in node.get("files", {}).items():
+                p = f"{prefix}/{k}" if prefix else k
+                if "files" in v:
+                    layout(v, p)
+                elif v.get("unpacked") or "link" in v:
+                    continue
+                else:
+                    if p in replacements:
+                        new_bytes = replacements[p]
+                        v["size"] = len(new_bytes)
+                        v["offset"] = str(cur_offset)
+                        if "integrity" in v:
+                            v["integrity"] = compute_file_integrity(new_bytes)
+                        write_plan.append((True, new_bytes, len(new_bytes)))
+                        cur_offset += len(new_bytes)
+                    else:
+                        orig_off = int(v["offset"])
+                        orig_sz = int(v["size"])
+                        v["offset"] = str(cur_offset)
+                        write_plan.append((False, orig_off, orig_sz))
+                        cur_offset += orig_sz
+
+        layout(hdr)
+
+        hdr_json_bytes = json.dumps(hdr, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        new_hash = hashlib.sha256(hdr_json_bytes).hexdigest()
+        pad = (4 - (len(hdr_json_bytes) % 4)) % 4
+        hdr_pickle_payload_size = 4 + len(hdr_json_bytes) + pad
+        hdr_pickle = struct.pack("<II", hdr_pickle_payload_size, len(hdr_json_bytes)) + hdr_json_bytes + (b"\x00" * pad)
+        size_pickle = struct.pack("<II", 4, len(hdr_pickle))
+
+        os.makedirs(os.path.dirname(dst_asar), exist_ok=True)
+        tmp_path = dst_asar + ".tmp"
+        with open(tmp_path, "wb") as out_f:
+            out_f.write(size_pickle)
+            out_f.write(hdr_pickle)
+            for is_rep, payload, sz in write_plan:
+                if is_rep:
+                    out_f.write(payload)
+                else:
+                    src_f.seek(data_base + payload)
+                    remaining = sz
+                    while remaining > 0:
+                        chunk = src_f.read(min(remaining, 1024 * 1024))
+                        out_f.write(chunk)
+                        remaining -= len(chunk)
+
+    os.replace(tmp_path, dst_asar)
+    return old_hash, new_hash, len(replacements)
+
+
+def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=False):
+    data = open(codex_exe, "rb").read()
+    marker = data.find(b'"service_tiers"')
+    if marker == -1:
+        raise RuntimeError(f"Could not locate embedded models.json in {codex_exe}")
+    start = data.rfind(b'"models":', 0, marker)
+    brace = data.rfind(b"{", max(0, start - 30), start)
+    decoder = json.JSONDecoder()
+    obj, _ = decoder.raw_decode(data[brace : brace + 3_000_000].decode("utf-8", errors="replace"))
+    added = 0
+    for m in obj.get("models", []):
+        tiers = m.get("service_tiers") or []
+        if tiers and not any(t.get("id") == "ultrafast" for t in tiers):
+            tiers.append(
+                {
+                    "id": "ultrafast",
+                    "name": "Ultrafast",
+                    "description": "The fastest available responses for latency-sensitive work",
+                }
+            )
+            m["service_tiers"] = tiers
+            added += 1
+        ast = m.get("additional_speed_tiers") or []
+        if ast and "ultrafast" not in ast:
+            ast.append("ultrafast")
+            m["additional_speed_tiers"] = ast
+    if not dry_run:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+    return len(obj.get("models", [])), added
+
+
+def update_exe_hashes(exe_path: str, pairs: list):
+    with open(exe_path, "rb") as f:
+        img = bytearray(f.read())
+    for label, old_h, new_h in pairs:
+        if old_h == new_h:
+            print(f"    [{label}] hash unchanged")
+            continue
+        ob, nb = old_h.encode("ascii"), new_h.encode("ascii")
+        cnt = img.count(ob)
+        if cnt != 1:
+            raise RuntimeError(f"Expected 1 occurrence of {label} hash in {exe_path}, found {cnt}")
+        img = img.replace(ob, nb, 1)
+        print(f"    [{label}] updated hash: {old_h[:12]}... -> {new_h[:12]}...")
+    with open(exe_path, "wb") as f:
+        f.write(img)
+
+
+def _new_stats():
+    return {
+        "webview_fast_ui": [],
+        "webview_fast_req": [],
+        "webview_fast_custom": [],
+        "webview_saved_st": [],
+        "webview_exec_st": [],
+        "app_saved_st": [],
+        "app_exec_st": [],
+    }
+
+
+def validate_store_build(src_app_dir: str, skip_catalog: bool = False):
+    """Fail-closed dry-run validation before modifying any existing patched installation."""
+    src_res = os.path.join(src_app_dir, "resources")
+    has_split = os.path.isfile(os.path.join(src_res, "webview.asar"))
+    stats = _new_stats()
+
+    w_cnt = 0
+    if has_split:
+        _, _, w_cnt = stream_patch_asar(
+            os.path.join(src_res, "webview.asar"), "", lambda p, txt: patch_webview_js(p, txt, stats), dry_run=True
+        )
+    _, _, a_cnt = stream_patch_asar(
+        os.path.join(src_res, "app.asar"),
+        "",
+        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats),
+        dry_run=True,
+    )
+    cat_info = None
+    if not skip_catalog:
+        cat_info = extract_and_write_ultrafast_catalog(os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=True)
+
+    ok = (
+        len(stats["webview_fast_ui"]) > 0
+        and len(stats["webview_fast_req"]) > 0
+        and len(stats["webview_fast_custom"]) == len(stats["webview_fast_req"])
+        and len(stats["webview_saved_st"]) >= 1
+        and len(stats["app_saved_st"]) >= 1
+    )
+    if not ok:
+        raise RuntimeError(f"Patch signature validation failed on {src_app_dir}: { {k: len(v) for k, v in stats.items()} }")
+    return has_split, w_cnt, a_cnt, cat_info, stats
+
+
+def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_name: str, link_mode: bool, skip_catalog: bool):
+    """Build or rebuild DST_ROOT using Junctions + HardLinks (or full copy) + patched 3 files."""
+    t0 = time.time()
+    # Validate first (fail-closed) BEFORE touching existing patched dir!
+    has_split, _, _, _, _ = validate_store_build(src_app_dir, skip_catalog=skip_catalog)
+
+    print(f"[2] Stopping running {exe_name} processes...")
+    subprocess.run(
+        ["taskkill", "/F", "/IM", exe_name],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    time.sleep(1.0)
+
+    print(f"[3] Preparing {DST_ROOT} (mode={'Junction+HardLink' if link_mode else 'FullCopy'})...")
+    if os.path.exists(DST_ROOT):
+        safe_remove_patched_dir(DST_ROOT)
+    os.makedirs(DST_ROOT, exist_ok=True)
+    dst_res = os.path.join(DST_ROOT, "resources")
+    os.makedirs(dst_res, exist_ok=True)
+
+    link_counts = {"junction": 0, "hardlink": 0, "copy": 0}
+    src_res = os.path.join(src_app_dir, "resources")
+
+    # Populate top-level entries
+    for entry in os.scandir(src_app_dir):
+        name = entry.name
+        dst_p = os.path.join(DST_ROOT, name)
+        if name.lower() == "resources":
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            if link_mode:
+                create_junction(dst_p, entry.path)
+                link_counts["junction"] += 1
+            else:
+                shutil.copytree(entry.path, dst_p)
+                link_counts["copy"] += 1
+        elif name.lower() == exe_name.lower():
+            shutil.copy2(entry.path, dst_p)
+            link_counts["copy"] += 1
+        else:
+            kind = link_or_copy_file(entry.path, dst_p, link_mode)
+            link_counts[kind] += 1
+
+    # Populate resources\ entries
+    skip_asar_names = {"app.asar"}
+    if has_split:
+        skip_asar_names.add("webview.asar")
+
+    for entry in os.scandir(src_res):
+        name = entry.name
+        dst_p = os.path.join(dst_res, name)
+        if name.lower() in skip_asar_names:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            if link_mode:
+                create_junction(dst_p, entry.path)
+                link_counts["junction"] += 1
+            else:
+                shutil.copytree(entry.path, dst_p)
+                link_counts["copy"] += 1
+        else:
+            kind = link_or_copy_file(entry.path, dst_p, link_mode)
+            link_counts[kind] += 1
+
+    print(
+        f"    Populated untouched assets in {time.time() - t0:.2f}s "
+        f"(junctions={link_counts['junction']}, hardlinks={link_counts['hardlink']}, copies={link_counts['copy']})"
+    )
+
+    stats = _new_stats()
+    hash_updates = []
+
+    if has_split:
+        print("[4] Streaming & patching webview.asar directly from Store...")
+        t1 = time.time()
+        w_old, w_new, w_cnt = stream_patch_asar(
+            os.path.join(src_res, "webview.asar"),
+            os.path.join(dst_res, "webview.asar"),
+            lambda p, txt: patch_webview_js(p, txt, stats),
+        )
+        print(f"    webview.asar built in {time.time() - t1:.2f}s ({w_cnt} files modified)")
+        hash_updates.append(("webview.asar", w_old, w_new))
+
+    print("[5] Streaming & patching app.asar directly from Store...")
+    t2 = time.time()
+    a_old, a_new, a_cnt = stream_patch_asar(
+        os.path.join(src_res, "app.asar"),
+        os.path.join(dst_res, "app.asar"),
+        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats),
+        drop_files=[".vite/build/app-server-host.js.owl-cjs-cache"],
+        patch_json_cache=[".vite/build/app-server-host.js"],
+    )
+    print(f"    app.asar built in {time.time() - t2:.2f}s ({a_cnt} files modified)")
+    hash_updates.append(("app.asar", a_old, a_new))
+
+    print("[6] Patch summary:")
+    for k, v in stats.items():
+        print(f"    {k}: {len(v)}")
+
+    exe_path = os.path.join(DST_ROOT, exe_name)
+    print(f"[7] Updating embedded ASAR SHA-256 hashes in {exe_name}...")
+    update_exe_hashes(exe_path, hash_updates)
+
+    if not skip_catalog:
+        total_m, added_m = extract_and_write_ultrafast_catalog(
+            os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=False
+        )
+        print(f"[8] Updated Ultrafast catalog: {CATALOG_OUT} ({total_m} models, {added_m} updated)")
+
+    meta = {
+        "package_full_name": pkg_full,
+        "store_root": store_root,
+        "exe_name": exe_name,
+        "link_mode": link_mode,
+        "patched_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(os.path.join(DST_ROOT, SYNC_META_FILE), "w", encoding="utf-8") as mf:
+        json.dump(meta, mf, indent=2)
+
+    create_auto_sync_shortcut(exe_path)
+    print(f"\nDONE in {time.time() - t0:.2f}s! Patched app: {exe_path}")
+    return exe_path
+
+
+def create_auto_sync_shortcut(exe_path: str):
+    """Create Desktop shortcut pointing to pythonw.exe --launch (auto-sync on Store update)."""
+    script_abs = os.path.abspath(__file__)
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pythonw):
+        pythonw = sys.executable
+
+    ps = (
+        "$desk = [Environment]::GetFolderPath('Desktop'); "
+        "$lnk = Join-Path $desk 'ChatGPT Codex (Patched).lnk'; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$s = $ws.CreateShortcut($lnk); "
+        f"$s.TargetPath = '{pythonw}'; "
+        f"$s.Arguments = '\"{script_abs}\" --launch'; "
+        f"$s.WorkingDirectory = '{DST_ROOT}'; "
+        f"$s.IconLocation = '{exe_path},0'; "
+        "$s.Description = 'ChatGPT Codex (Auto-Sync Patched Fast + Ultrafast)'; "
+        "$s.Save(); Write-Output $lnk"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        check=True,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    print(f"    Auto-sync shortcut saved: {res.stdout.strip()}")
+
+
+def _log_sync(msg: str):
+    try:
+        os.makedirs(os.path.dirname(SYNC_LOG_PATH), exist_ok=True)
+        with open(SYNC_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.datetime.now().isoformat(timespec='seconds')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _show_error_box(title: str, text: str):
+    try:
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    except Exception:
+        pass
+
+
+def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list):
+    """Fast-path launch: sync only when Microsoft Store package version changed."""
+    pkg_full, store_root = detect_store_package()
+    meta_path = os.path.join(DST_ROOT, SYNC_META_FILE)
+    needs_sync = True
+    exe_name = "ChatGPT.exe"
+
+    if os.path.isfile(meta_path):
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+            exe_name = meta.get("exe_name", "ChatGPT.exe")
+            exe_path = os.path.join(DST_ROOT, exe_name)
+            if meta.get("package_full_name") == pkg_full and os.path.isfile(exe_path):
+                needs_sync = False
+        except Exception:
+            needs_sync = True
+
+    if needs_sync:
+        _log_sync(f"Store version change detected -> syncing to {pkg_full} ({store_root})")
+        src_app_dir, exe_name = resolve_app_dir(store_root)
+        exe_path = build_patched_copy(pkg_full, store_root, src_app_dir, exe_name, link_mode, skip_catalog)
+        _log_sync(f"Auto-sync complete -> {pkg_full}")
+    else:
+        exe_path = os.path.join(DST_ROOT, exe_name)
+
+    # Spawn detached so launcher exits immediately
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    subprocess.Popen(
+        [exe_path, *extra_args],
+        cwd=DST_ROOT,
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Space-saving (Junction+HardLink) & auto-syncing patcher for Store ChatGPT/Codex"
+    )
+    ap.add_argument("--store-root", help="Explicit WindowsApps package root path")
+    ap.add_argument("--dry-run", action="store_true", help="Validate patch signatures without modifying files")
+    ap.add_argument("--copy-all", action="store_true", help="Copy all files instead of Junction+HardLink")
+    ap.add_argument("--skip-catalog", action="store_true", help="Do not generate models_catalog_ultrafast.json")
+    ap.add_argument("--launch", action="store_true", help="Auto-sync if Store updated, then launch patched app")
+    args, unknown = ap.parse_known_args()
+
+    link_mode = not args.copy_all
+
+    if args.launch:
+        try:
+            launch_with_auto_sync(link_mode=link_mode, skip_catalog=args.skip_catalog, extra_args=unknown)
+        except Exception as exc:
+            _log_sync(f"ERROR during auto-sync launch: {exc}")
+            _show_error_box(
+                "ChatGPT Codex (Patched) Auto-Sync Failed",
+                f"Auto-sync failed after Store update:\n\n{exc}\n\nLog: {SYNC_LOG_PATH}",
+            )
+            sys.exit(1)
+        return
+
+    t0 = time.time()
+    pkg_full, store_root = detect_store_package(args.store_root)
+    src_app_dir, exe_name = resolve_app_dir(store_root)
+    print(f"[1] Detected Store package: {pkg_full}")
+    print(f"    InstallLocation: {store_root}")
+    print(f"    App dir: {src_app_dir} ({exe_name})")
+
+    if args.dry_run:
+        has_split, w_cnt, a_cnt, cat_info, stats = validate_store_build(src_app_dir, skip_catalog=args.skip_catalog)
+        print(f"    Layout: {'split (app.asar + webview.asar)' if has_split else 'single (app.asar)'}")
+        if has_split:
+            print(f"    webview.asar candidate modified files: {w_cnt}")
+        print(f"    app.asar candidate modified files: {a_cnt}")
+        if cat_info:
+            print(f"    Embedded models.json: {cat_info[0]} models ({cat_info[1]} eligible for ultrafast)")
+        print("[2] Patch target counts:")
+        for k, v in stats.items():
+            print(f"    {k}: {len(v)}")
+        print(f"\nDRY-RUN OK in {time.time() - t0:.2f}s.")
+        return
+
+    build_patched_copy(pkg_full, store_root, src_app_dir, exe_name, link_mode=link_mode, skip_catalog=args.skip_catalog)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,104 @@
+---
+name: codex-windows-fast-ultrafast-unlock
+description: >-
+  Unlock Fast (priority) and Ultrafast (ultrafast) speed buttons and outbound service_tier
+  requests in the Windows Microsoft Store ChatGPT / Codex Desktop app (26.1123+ split
+  app.asar + webview.asar architecture) under API Key + custom relay mode without any
+  ChatGPT account credentials or Windows SDK / MSIX re-signing. Uses NTFS Directory
+  Junctions + HardLinks to avoid duplicating ~1.22 GB of Store files and an auto-sync
+  launcher shortcut that automatically re-patches when Microsoft Store updates the app.
+  Use when the user wants to enable Fast/Ultrafast UI controls in Codex Desktop on Windows,
+  enable space-saving auto-sync, or re-patch after a Microsoft Store update.
+---
+
+# Codex Windows Store Fast & Ultrafast Unlocker (Space-Saving + Auto-Sync)
+
+## Hard Constraints
+
+- **Zero ChatGPT credentials**: Never write or retain ChatGPT OAuth tokens; `~/.codex/auth.json` must remain absent (or contain only a relay API key / `{}`).
+- **Never modify the official Store package**: Leave `C:\Program Files\WindowsApps\OpenAI.Codex_*` untouched (`SignatureKind=Store`).
+- **Safe junction removal**: Because `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched` contains NTFS Directory Junctions pointing into `WindowsApps`, always remove junctions with `rmdir` (or `safe_remove_patched_dir` in the script) rather than tools that follow reparse points.
+- **Honest relay reporting**: Always verify wire payloads (`service_tier`) and report upstream relay overrides/downgrades (e.g., returning `"auto"`) truthfully.
+- **No lingering hidden-desktop GUI instances**: If an agent launches `ChatGPT.exe` from a sandboxed/non-interactive terminal desktop (e.g., `WinSta0\exebox-*`) for CDP/UI verification, always terminate it (`taskkill /F /IM ChatGPT.exe`) after testing. Leaving it running holds Electron's single-instance lock on the invisible desktop and prevents the user's real Desktop shortcut clicks from showing a window.
+
+## Architecture (Store `26.1123+`)
+
+1. **Split ASAR & Integrity**: Store `26.1123+` moves renderer assets into `resources\webview.asar`. `ChatGPT.exe` embeds SHA-256 header hashes for both `resources\app.asar` and `resources\webview.asar`, and each ASAR header stores per-file 4 MB block SHA-256 `integrity`.
+2. **JS Auth Gates Unlocked**:
+   - `webview.asar`: `ipV4` (`serviceTierAccess`), `PAzX` (`Failed to read service tier`), `mGK9` (null-account custom provider resolver), and `400187.*.js` (`readServiceTier` + execution config `serviceTier`).
+   - `app.asar`: `.vite/build/app-server-host.js` (`readServiceTier` + execution config `serviceTier`), with stale `.owl-cjs-cache` entries cleared.
+3. **Ultrafast Model Catalog**: `codex.exe`'s embedded `models.json` only advertises `priority` (`Fast`). Extracting it to `~/.codex/models_catalog_ultrafast.json` with `ultrafast` added and referencing it via `model_catalog_json` enables `Ultrafast` in both UI and outbound requests without patching `codex.exe`.
+4. **Space-Saving Link Layout (No Admin Required)**:
+   - Untouched subdirectories (`locales`, `plugins`, `cua_node`, `app.asar.unpacked`, `skills`, `native`, `tectonic`, etc.) -> **NTFS Directory Junctions** (`mklink /J`, 0 extra bytes).
+   - Untouched large binaries (`chrome.dll`, `codex.exe`, `codex-code-mode-host.exe`, `codex-windows-sandbox-service.exe`, etc.) -> **NTFS HardLinks** (`os.link`, 0 extra bytes; auto-fallback to copy for non-hardlinkable data files).
+   - Only modified files (`ChatGPT.exe`, `resources\app.asar`, `resources\webview.asar`) + small non-hardlinkable data files take new space (**~424 MB** vs **~1.65 GB** full copy, saving **~1.22 GB / 74%**).
+5. **Auto-Sync on Store Update**:
+   - Desktop shortcut `ChatGPT Codex (Patched).lnk` invokes `pythonw.exe patch_codex_store.py --launch` (hidden, no console flash, keeps ChatGPT icon).
+   - Checks installed Store `PackageFullName` via Windows Registry (`HKCU\...\AppModel\Repository\Packages`, ~3 ms) against `.store-sync.json`:
+     - **Unchanged**: spawns `ChatGPT.exe` immediately.
+     - **Store updated**: runs fail-closed dry-run validation first, then rebuilds junctions/hardlinks, streams & patches `webview.asar`/`app.asar`/`ChatGPT.exe`, updates `models_catalog_ultrafast.json` (~4 s total), logs to `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log`, and launches the updated app.
+
+## Procedure
+
+### 1. Backup `~/.codex/config.toml` & Dry-Run Check
+
+```powershell
+Copy-Item "$env:USERPROFILE\.codex\config.toml" "$env:USERPROFILE\.codex\config.toml.bak.$(Get-Date -Format yyyyMMdd-HHmmss)" -Force
+python "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py" --dry-run
+```
+
+If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.asar` for renamed module IDs (`mGK9` / `PAzX` / `ipV4`) before patching.
+
+### 2. Build Space-Saving Patched Copy & Auto-Sync Shortcut
+
+Run [patch_codex_store.py](./scripts/patch_codex_store.py):
+
+```powershell
+python "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
+```
+
+(Pass `--copy-all` only if a full copy without Junction/HardLink is explicitly needed.)
+
+### 3. Configure `~/.codex/config.toml`
+
+Ensure these keys exist in `~/.codex/config.toml` (preserve existing comments and settings):
+
+```toml
+model_catalog_json = "C:\\Users\\<USER>\\.codex\\models_catalog_ultrafast.json"
+
+[model_providers.<active_provider>]
+requires_openai_auth = false
+http_headers = { "x-openai-actor-authorization" = "codex-unlock" }
+
+[features]
+fast_mode = true
+ultrafast_mode = true
+```
+
+Validate TOML syntax:
+
+```powershell
+python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.toml','rb'))"
+```
+
+### 4. Verify Wire Requests, Auto-Sync & Live UI
+
+1. **Wire verification** via [verify_wire_tiers.js](./scripts/verify_wire_tiers.js):
+   ```powershell
+   node "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\verify_wire_tiers.js"
+   ```
+   Confirm outbound `POST /v1/responses` carries `"service_tier": "priority"` and `"service_tier": "ultrafast"` with zero `not advertised` warnings, and report upstream status + response `service_tier` honestly.
+
+2. **Live UI & Auto-Sync verification**:
+   - Have the user launch via Desktop shortcut `ChatGPT Codex (Patched).lnk` on their interactive desktop (or if the agent launches it in a sandboxed terminal for automated CDP checks, **always** run `taskkill /F /IM ChatGPT.exe` immediately after verification so no hidden-desktop instance holds the single-instance lock).
+   - Open bottom-right model picker -> click lightning Speed button -> confirm **标准 / 快速 / 超快** (`Standard / Fast / Ultrafast`) all render and clicking **超快** writes `service_tier = "ultrafast"` to `~/.codex/config.toml`.
+   - Confirm `Test-Path "$env:USERPROFILE\.codex\auth.json"` is `False` and `(Get-AppxPackage OpenAI.Codex).SignatureKind` is `Store`.
+
+## Rollback
+
+1. Close patched `ChatGPT.exe`, then safely delete `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched` (removes junctions without touching `WindowsApps`):
+   ```powershell
+   python -c "import sys; sys.path.insert(0, r'$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
+   ```
+2. Delete Desktop shortcut `ChatGPT Codex (Patched).lnk`, `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log`, and `~/.codex/models_catalog_ultrafast.json`.
+3. Restore `~/.codex/config.toml` from backup. Official Store package was never modified.
