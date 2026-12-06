@@ -44,7 +44,7 @@ description: >-
 
 ```powershell
 Copy-Item "$env:USERPROFILE\.codex\config.toml" "$env:USERPROFILE\.codex\config.toml.bak.$(Get-Date -Format yyyyMMdd-HHmmss)" -Force
-python "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py" --dry-run
+python "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py" --dry-run
 ```
 
 If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.asar` for renamed module IDs (`mGK9` / `PAzX` / `ipV4`) before patching.
@@ -54,7 +54,7 @@ If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.a
 Run [patch_codex_store.py](./scripts/patch_codex_store.py):
 
 ```powershell
-python "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
+python "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
 ```
 
 (Pass `--copy-all` only if a full copy without Junction/HardLink is explicitly needed.)
@@ -85,7 +85,7 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
 
 1. **Wire verification** via [verify_wire_tiers.js](./scripts/verify_wire_tiers.js):
    ```powershell
-   node "$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts\verify_wire_tiers.js"
+   node "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\verify_wire_tiers.js"
    ```
    Confirm outbound `POST /v1/responses` carries `"service_tier": "priority"` and `"service_tier": "ultrafast"` with zero `not advertised` warnings, and report upstream status + response `service_tier` honestly.
 
@@ -94,11 +94,21 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
    - Open bottom-right model picker -> click lightning Speed button -> confirm **标准 / 快速 / 超快** (`Standard / Fast / Ultrafast`) all render and clicking **超快** writes `service_tier = "ultrafast"` to `~/.codex/config.toml`.
    - Confirm `Test-Path "$env:USERPROFILE\.codex\auth.json"` is `False` and `(Get-AppxPackage OpenAI.Codex).SignatureKind` is `Store`.
 
+## Troubleshooting
+
+- **Only `Fast` appears and `Ultrafast` disappears after switching relay/provider**:
+  External provider-switching tools or manual edits to `~/.codex/config.toml` often rewrite the top-level keys and drop `model_catalog_json`. Without `model_catalog_json`, `codex.exe` falls back to its embedded `models.json`, which only advertises `priority` (`Fast`).
+  - **Fix**: Ensure `model_catalog_json = "C:\\Users\\<USER>\\.codex\\models_catalog_ultrafast.json"` is present at top level in `~/.codex/config.toml` and `[features] ultrafast_mode = true` is set, then fully quit `ChatGPT.exe` from the system tray and relaunch via `ChatGPT Codex (Patched).lnk`.
+  - **Verify without spending tokens**: Query `codex.exe app-server` `model/list` JSON-RPC (`initialize` -> `initialized` -> `model/list`) and confirm the active model reports `serviceTiers: ['priority', 'ultrafast']`.
+- **Shortcut clicked, process runs in Task Manager, but no window opens**:
+  - Check if the skill directory was moved/renamed so `ChatGPT Codex (Patched).lnk` points to a stale `patch_codex_store.py` path (`pythonw.exe` fails silently). Re-run `patch_codex_store.py` or `create_auto_sync_shortcut()` to refresh the `.lnk`.
+  - Or check if a lingering `ChatGPT.exe` from an earlier non-interactive/sandboxed desktop session is holding Electron's single-instance lock (`taskkill /F /IM ChatGPT.exe`, then relaunch from the real desktop).
+
 ## Rollback
 
 1. Close patched `ChatGPT.exe`, then safely delete `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched` (removes junctions without touching `WindowsApps`):
    ```powershell
-   python -c "import sys; sys.path.insert(0, r'$env:USERPROFILE\.agents\skills\codex-windows-fast-ultrafast-unlock\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
+   python -c "import sys; sys.path.insert(0, r'$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
    ```
 2. Delete Desktop shortcut `ChatGPT Codex (Patched).lnk`, `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log`, and `~/.codex/models_catalog_ultrafast.json`.
 3. Restore `~/.codex/config.toml` from backup. Official Store package was never modified.

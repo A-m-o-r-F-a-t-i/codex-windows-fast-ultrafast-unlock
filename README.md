@@ -54,6 +54,15 @@ node .\scripts\verify_wire_tiers.js
 
 脚本会起一个本地转发代理，依次用 `priority` 和 `ultrafast` 调用 `codex.exe exec`，打印实际发出的 `service_tier` 以及上游返回的 `service_tier`。
 
+## 常见问题排查
+
+- **切换中转站或配置后，界面只剩 `Fast` 没有 `Ultrafast`**：
+  部分切站工具或手动修改 `~/.codex/config.toml` 时会重写顶部字段并删掉 `model_catalog_json`。缺少该字段时 `codex.exe` 会回退内置 `models.json`（仅声明了 `priority` / Fast）。
+  - 解决方法：确认 `~/.codex/config.toml` 顶部保留 `model_catalog_json = "C:\\Users\\<你的用户名>\\.codex\\models_catalog_ultrafast.json"` 且 `[features]` 中有 `ultrafast_mode = true`，从系统托盘**完全退出** `ChatGPT.exe` 后重新双击桌面快捷方式启动即可。
+- **双击桌面快捷方式后后台有进程但无窗口**：
+  - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
+  - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
+
 ## 卸载 / 回滚
 
 1. 关闭运行中的 `ChatGPT.exe`。
