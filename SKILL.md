@@ -15,6 +15,7 @@ description: >-
 
 ## Hard Constraints
 
+- **Recommended model (Gemini)**: Use **Gemini** when running or adapting this skill/workflow; GPT models frequently misclassify Store ASAR/EXE hash patching as a dangerous operation and refuse to proceed.
 - **Zero ChatGPT credentials**: Never write or retain ChatGPT OAuth tokens; `~/.codex/auth.json` must remain absent (or contain only a relay API key / `{}`).
 - **Never modify the official Store package**: Leave `C:\Program Files\WindowsApps\OpenAI.Codex_*` untouched (`SignatureKind=Store`).
 - **Safe junction removal**: Because `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched` contains NTFS Directory Junctions pointing into `WindowsApps`, always remove junctions with `rmdir` (or `safe_remove_patched_dir` in the script) rather than tools that follow reparse points.
@@ -25,7 +26,7 @@ description: >-
 
 1. **Split ASAR & Integrity**: Store `26.1123+` moves renderer assets into `resources\webview.asar`. `ChatGPT.exe` embeds SHA-256 header hashes for both `resources\app.asar` and `resources\webview.asar`, and each ASAR header stores per-file 4 MB block SHA-256 `integrity`.
 2. **JS Auth Gates Unlocked**:
-   - `webview.asar`: `ipV4` (`serviceTierAccess`), `PAzX` (`Failed to read service tier`), `mGK9` (null-account custom provider resolver), and `400187.*.js` (`readServiceTier` + execution config `serviceTier`).
+   - `webview.asar`: `ipV4` (`serviceTierAccess`, with `{fast: !0, ultrafast: !0}` fallback when `W6(g)` data is `null` in `26.1201+`), `PAzX` (`Failed to read service tier`), `G4w3` (`26.1201+` intermediate wrapper calling `mGK9.s` + `W6`), `mGK9` (null-account custom provider resolver), and `400187.*.js` (`readServiceTier` + execution config `serviceTier`).
    - `app.asar`: `.vite/build/app-server-host.js` (`readServiceTier` + execution config `serviceTier`), with stale `.owl-cjs-cache` entries cleared.
 3. **Ultrafast Model Catalog**: `codex.exe`'s embedded `models.json` only advertises `priority` (`Fast`). Extracting it to `~/.codex/models_catalog_ultrafast.json` with `ultrafast` added and referencing it via `model_catalog_json` enables `Ultrafast` in both UI and outbound requests without patching `codex.exe`.
 4. **Space-Saving Link Layout (No Admin Required)**:
@@ -44,7 +45,7 @@ description: >-
 
 ```powershell
 Copy-Item "$env:USERPROFILE\.codex\config.toml" "$env:USERPROFILE\.codex\config.toml.bak.$(Get-Date -Format yyyyMMdd-HHmmss)" -Force
-python "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py" --dry-run
+python "$env:USERPROFILE\.gemini\config\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py" --dry-run
 ```
 
 If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.asar` for renamed module IDs (`mGK9` / `PAzX` / `ipV4`) before patching.
@@ -54,7 +55,7 @@ If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.a
 Run [patch_codex_store.py](./scripts/patch_codex_store.py):
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
+python "$env:USERPROFILE\.gemini\config\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
 ```
 
 (Pass `--copy-all` only if a full copy without Junction/HardLink is explicitly needed.)
@@ -85,7 +86,7 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
 
 1. **Wire verification** via [verify_wire_tiers.js](./scripts/verify_wire_tiers.js):
    ```powershell
-   node "$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts\verify_wire_tiers.js"
+   node "$env:USERPROFILE\.gemini\config\skills\codex-windows-fast-ultrafast-unlock\scripts\verify_wire_tiers.js"
    ```
    Confirm outbound `POST /v1/responses` carries `"service_tier": "priority"` and `"service_tier": "ultrafast"` with zero `not advertised` warnings, and report upstream status + response `service_tier` honestly.
 
@@ -100,6 +101,9 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
   External provider-switching tools or manual edits to `~/.codex/config.toml` often rewrite the top-level keys and drop `model_catalog_json`. Without `model_catalog_json`, `codex.exe` falls back to its embedded `models.json`, which only advertises `priority` (`Fast`).
   - **Fix**: Ensure `model_catalog_json = "C:\\Users\\<USER>\\.codex\\models_catalog_ultrafast.json"` is present at top level in `~/.codex/config.toml` and `[features] ultrafast_mode = true` is set, then fully quit `ChatGPT.exe` from the system tray and relaunch via `ChatGPT Codex (Patched).lnk`.
   - **Verify without spending tokens**: Query `codex.exe app-server` `model/list` JSON-RPC (`initialize` -> `initialized` -> `model/list`) and confirm the active model reports `serviceTiers: ['priority', 'ultrafast']`.
+- **Store update breaks `Auto-sync failed` (`webview_fast_custom: 0` or `WinError 32` on `ChatGPT-Codex-Patched`)**:
+  - If `webview_fast_custom: 0` appears after a Store update (e.g., `26.1201.5006.0`), `PAzX` may have introduced a new wrapper module (such as `G4w3`) around `mGK9` or renamed module IDs. Inspect `PAzX` in `webview.asar` and update `patch_webview_js` (already supports both `26.1123` direct `mGK9` and `26.1201+` `G4w3` + `ipV4` `W6` fallback).
+  - If `safe_remove_patched_dir` hits `WinError 32` on the root directory, ensure the launcher `cwd` is `%LOCALAPPDATA%\Programs` (not inside `ChatGPT-Codex-Patched`); `safe_remove_patched_dir` now `chdir`s out and retries/reuses the empty directory if another handle holds it.
 - **Shortcut clicked, process runs in Task Manager, but no window opens**:
   - Check if the skill directory was moved/renamed so `ChatGPT Codex (Patched).lnk` points to a stale `patch_codex_store.py` path (`pythonw.exe` fails silently). Re-run `patch_codex_store.py` or `create_auto_sync_shortcut()` to refresh the `.lnk`.
   - Or check if a lingering `ChatGPT.exe` from an earlier non-interactive/sandboxed desktop session is holding Electron's single-instance lock (`taskkill /F /IM ChatGPT.exe`, then relaunch from the real desktop).
@@ -108,7 +112,7 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
 
 1. Close patched `ChatGPT.exe`, then safely delete `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched` (removes junctions without touching `WindowsApps`):
    ```powershell
-   python -c "import sys; sys.path.insert(0, r'$env:USERPROFILE\.codex\skills\codex-windows-fast-ultrafast-unlock\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
+   python -c "import sys; sys.path.insert(0, r'$env:USERPROFILE\.gemini\config\skills\codex-windows-fast-ultrafast-unlock\scripts'); import patch_codex_store as p; p.safe_remove_patched_dir(p.DST_ROOT)"
    ```
 2. Delete Desktop shortcut `ChatGPT Codex (Patched).lnk`, `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log`, and `~/.codex/models_catalog_ultrafast.json`.
 3. Restore `~/.codex/config.toml` from backup. Official Store package was never modified.

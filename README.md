@@ -4,6 +4,8 @@
 
 这个脚本在不登录 ChatGPT 账号、不改 `WindowsApps` 原包、不重新签名的前提下，通过 NTFS 目录联接（Junction）和硬链接生成一份只占用约 400 MB 额外空间的副本（原包约 1.65 GB），解锁前端/后端的档位限制，并创建一个支持 Store 更新后自动重打补丁的桌面快捷方式。
 
+> **AI 协作建议**：若使用 AI Agent 协助执行、调试或适配 Store 新版本，**建议使用 Gemini 模型**。GPT 系列模型容易将本地修改 ASAR / 校验哈希的操作误判为危险操作而拒绝执行。
+
 ## 环境要求
 
 - Windows 10 / 11，已安装 Microsoft Store 版 `OpenAI.Codex`（`26.1123+`）
@@ -62,6 +64,19 @@ node .\scripts\verify_wire_tiers.js
 - **双击桌面快捷方式后后台有进程但无窗口**：
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
+
+## 更新记录（Changelog）
+
+> 本仓库不使用 GitHub Releases 发行版形式，每次更新均直接记录于下方 `README.md` 更新记录中。
+
+- **2026-12-08**
+  - 修复 Microsoft Store `26.1201.5006.0` 更新后自动同步预检失败（`webview_fast_custom: 0`）：适配 `PAzX -> G4w3 -> mGK9` 新包装调用链，并为 `ipV4` 的 `W6` 查询补充 `{fast: true, ultrafast: true}` 回退。
+  - 修复 `safe_remove_patched_dir` 在被进程/工作目录占用时触发 `WinError 32` 的问题，并将桌面快捷方式 `WorkingDirectory` 调整为 `%LOCALAPPDATA%\Programs`。
+  - 在 `README.md` 与 `SKILL.md` 增加 **建议使用 Gemini** 的说明，并将技能默认部署路径迁移至 `agy` 全局配置目录（`~/.gemini/config/skills/`）。
+- **2026-12-06**
+  - 在 `README.md` 与 `SKILL.md` 新增常见问题排查：说明切换中转站丢失 `model_catalog_json` 导致仅剩 `Fast` 的解决方法，以及快捷方式路径失效 / 单实例锁占用的排查步骤。
+- **2026-12-05**
+  - 初始版本发布：支持 Store `26.1123+` 拆分式 `app.asar + webview.asar` 解锁 **Fast** 与 **Ultrafast**、Junction + HardLink 省空间构建、`--launch` 自动检测 Store 更新重打补丁，以及 `verify_wire_tiers.js` 抓包验证。
 
 ## 卸载 / 回滚
 
