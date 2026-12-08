@@ -841,6 +841,50 @@ def _show_error_box(title: str, text: str):
         pass
 
 
+def ensure_ultrafast_config():
+    """Auto-heal model_catalog_json and [features] flags in ~/.codex/config.toml if stripped."""
+    cfg_path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+    if not os.path.isfile(cfg_path) or not os.path.isfile(CATALOG_OUT):
+        return
+    try:
+        txt = open(cfg_path, encoding="utf-8").read()
+    except OSError:
+        return
+
+    changed = False
+    cat_escaped = CATALOG_OUT.replace("\\", "\\\\")
+    if not re.search(r"^\s*model_catalog_json\s*=", txt, re.M):
+        m_sec = re.search(r"^\s*\[", txt, re.M)
+        ins = f'model_catalog_json = "{cat_escaped}"\n'
+        if m_sec:
+            txt = txt[: m_sec.start()] + ins + txt[m_sec.start() :]
+        else:
+            txt = ins + txt
+        changed = True
+
+    m_feat = re.search(r"^(\s*\[features\]\s*\r?\n)", txt, re.M)
+    if m_feat:
+        next_sec = re.search(r"^\s*\[", txt[m_feat.end() :], re.M)
+        feat_end = m_feat.end() + next_sec.start() if next_sec else len(txt)
+        feat_body = txt[m_feat.end() : feat_end]
+        add_lines = []
+        if not re.search(r"^\s*fast_mode\s*=", feat_body, re.M):
+            add_lines.append("fast_mode = true\n")
+        if not re.search(r"^\s*ultrafast_mode\s*=", feat_body, re.M):
+            add_lines.append("ultrafast_mode = true\n")
+        if add_lines:
+            txt = txt[: m_feat.end()] + "".join(add_lines) + txt[m_feat.end() :]
+            changed = True
+
+    if changed:
+        try:
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(txt)
+            _log_sync("Auto-healed model_catalog_json / [features] in config.toml")
+        except OSError:
+            pass
+
+
 def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list):
     """Fast-path launch: sync only when Microsoft Store package version changed."""
     pkg_full, store_root = detect_store_package()
@@ -865,6 +909,9 @@ def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list)
         _log_sync(f"Auto-sync complete -> {pkg_full}")
     else:
         exe_path = os.path.join(DST_ROOT, exe_name)
+
+    if not skip_catalog:
+        ensure_ultrafast_config()
 
     # Spawn detached so launcher exits immediately
     DETACHED_PROCESS = 0x00000008

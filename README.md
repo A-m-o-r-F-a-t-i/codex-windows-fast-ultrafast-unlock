@@ -70,6 +70,7 @@ node .\scripts\verify_wire_tiers.js
 > 本仓库不使用 GitHub Releases 发行版形式，每次更新均直接记录于下方 `README.md` 更新记录中。
 
 - **2026-12-08**
+  - 为 `--launch` 启动器新增 `ensure_ultrafast_config()` 自愈逻辑：每次通过快捷方式启动时，若 `~/.codex/config.toml` 中的 `model_catalog_json` 或 `[features]` 的 `fast_mode` / `ultrafast_mode` 被切站工具移除，自动补回后再拉起应用。
   - 修复 Microsoft Store `26.1201.5006.0` 更新后自动同步预检失败（`webview_fast_custom: 0`）：适配 `PAzX -> G4w3 -> mGK9` 新包装调用链，并为 `ipV4` 的 `W6` 查询补充 `{fast: true, ultrafast: true}` 回退。
   - 修复 `safe_remove_patched_dir` 在被进程/工作目录占用时触发 `WinError 32` 的问题，并将桌面快捷方式 `WorkingDirectory` 调整为 `%LOCALAPPDATA%\Programs`。
   - 在 `README.md` 与 `SKILL.md` 增加 **建议使用 Gemini** 的说明，并将技能默认部署路径迁移至 `agy` 全局配置目录（`~/.gemini/config/skills/`）。
