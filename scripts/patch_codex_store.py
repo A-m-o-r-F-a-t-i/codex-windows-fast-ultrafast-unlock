@@ -841,8 +841,21 @@ def _show_error_box(title: str, text: str):
         pass
 
 
+def _load_catalog_slugs(catalog_path: str) -> set[str]:
+    try:
+        data = json.load(open(catalog_path, encoding="utf-8"))
+        return {str(m.get("slug")) for m in data.get("models", []) if m.get("slug")}
+    except Exception:
+        return set()
+
+
 def ensure_ultrafast_config():
-    """Auto-heal model_catalog_json and [features] flags in ~/.codex/config.toml if stripped."""
+    """Auto-heal model_catalog_json and [features] flags in ~/.codex/config.toml if stripped.
+
+    Skip/remove models_catalog_ultrafast.json when the configured `model` is a non-GPT/custom
+    model not present in the catalog, otherwise codex.exe overrides models_cache.json with the
+    GPT-only catalog and falls back to GPT models.
+    """
     cfg_path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
     if not os.path.isfile(cfg_path) or not os.path.isfile(CATALOG_OUT):
         return
@@ -853,14 +866,37 @@ def ensure_ultrafast_config():
 
     changed = False
     cat_escaped = CATALOG_OUT.replace("\\", "\\\\")
-    if not re.search(r"^\s*model_catalog_json\s*=", txt, re.M):
-        m_sec = re.search(r"^\s*\[", txt, re.M)
-        ins = f'model_catalog_json = "{cat_escaped}"\n'
-        if m_sec:
-            txt = txt[: m_sec.start()] + ins + txt[m_sec.start() :]
-        else:
-            txt = ins + txt
-        changed = True
+    m_model = re.search(r'^\s*model\s*=\s*["\']([^"\']+)["\']', txt, re.M)
+    current_model = m_model.group(1).strip() if m_model else ""
+    catalog_slugs = _load_catalog_slugs(CATALOG_OUT)
+    use_ultrafast_catalog = (not current_model) or (current_model in catalog_slugs)
+
+    m_cat = re.search(r'^\s*model_catalog_json\s*=\s*["\']([^"\']+)["\']\s*\r?\n?', txt, re.M)
+    if use_ultrafast_catalog:
+        if not m_cat:
+            m_sec = re.search(r"^\s*\[", txt, re.M)
+            ins = f'model_catalog_json = "{cat_escaped}"\n'
+            if m_sec:
+                txt = txt[: m_sec.start()] + ins + txt[m_sec.start() :]
+            else:
+                txt = ins + txt
+            changed = True
+    elif m_cat:
+        configured_cat = os.path.normcase(os.path.normpath(m_cat.group(1).replace("\\\\", "\\")))
+        if configured_cat == os.path.normcase(os.path.normpath(CATALOG_OUT)):
+            txt = txt[: m_cat.start()] + txt[m_cat.end() :]
+            changed = True
+
+    if not use_ultrafast_catalog:
+        work_cache = os.path.join(os.path.expanduser("~"), ".codex", "models_cache.codex_work_desktop.json")
+        if os.path.isfile(work_cache):
+            work_slugs = _load_catalog_slugs(work_cache)
+            if current_model and current_model not in work_slugs:
+                try:
+                    os.remove(work_cache)
+                    _log_sync(f"Removed stale models_cache.codex_work_desktop.json (missing {current_model})")
+                except OSError:
+                    pass
 
     m_feat = re.search(r"^(\s*\[features\]\s*\r?\n)", txt, re.M)
     if m_feat:

@@ -62,6 +62,9 @@ node .\scripts\verify_wire_tiers.js
   部分切站工具（特别是 **CC Switch**）或手动修改 `~/.codex/config.toml` 时会重写顶部字段并删掉 `model_catalog_json`。缺少该字段时 `codex.exe` 会回退内置 `models.json`（仅声明了 `priority` / Fast）。
   - **CC Switch 根因与彻底修复**：CC Switch 在 `~/.cc-switch/cc-switch.db` 的 `settings` 表中维护了 `common_config_codex`（Codex 通用配置），每次切换供应商都会将其合并覆盖到 `~/.codex/config.toml`。只需在 CC Switch 的 **Codex 通用配置**（或退出 CC Switch 后更新数据库中的 `common_config_codex`）中加入 `model_catalog_json = "C:\\Users\\<你的用户名>\\.codex\\models_catalog_ultrafast.json"` 以及 `[features]` 下的 `fast_mode = true`、`ultrafast_mode = true`，之后切换供应商即可永久保留。
   - **临时恢复**：确认 `~/.codex/config.toml` 顶部保留 `model_catalog_json` 且 `[features]` 中有 `ultrafast_mode = true`（通过本仓库桌面快捷方式启动也会自动自愈补回），从系统托盘**完全退出** `ChatGPT.exe` 后重新双击桌面快捷方式启动即可。
+- **切换到非 GPT / 自定义模型（如 `deepseek-flash`）后，启动仍显示或使用 GPT 模型**：
+  `models_catalog_ultrafast.json` 仅包含内置的 14 个 GPT 模型。若 `config.toml` 中仍设置了指向该文件的 `model_catalog_json`，`codex.exe` 会忽略 `models_cache.json` 中的非 GPT 模型并回退到 GPT 模型。
+  - **解决**：`patch_codex_store.py --launch` 的 `ensure_ultrafast_config()` 已兼容非 GPT 模型——当检测到 `config.toml` 的 `model` 不在 `models_catalog_ultrafast.json` 中时，会跳过注入并自动移除指向该文件的 `model_catalog_json`；切回 GPT 模型时再自动恢复。若桌面端输入框最近模型仍缓存旧 GPT 模型，可同步清理/更新 `~/.codex/.codex-global-state.sqlite` 中 `electron-owner-atoms:signed-out` 下的 `composer-recent-model-configurations-v1`。
 - **双击桌面快捷方式后后台有进程但无窗口**：
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
@@ -71,6 +74,7 @@ node .\scripts\verify_wire_tiers.js
 > 本仓库不使用 GitHub Releases 发行版形式，每次更新均直接记录于下方 `README.md` 更新记录中。
 
 - **2026-12-08**
+  - 修复非 GPT / 自定义模型（如 `deepseek-flash`）与 `models_catalog_ultrafast.json` 及桌面端专属缓存 `models_cache.codex_work_desktop.json` 的冲突：`ensure_ultrafast_config()` 在启动时会校验 `config.toml` 当前 `model` 是否属于 `models_catalog_ultrafast.json`，若为非 GPT 模型则跳过注入并自动移除该 `model_catalog_json` 行，同时清理不含当前模型的陈旧 `models_cache.codex_work_desktop.json`；同步更新 `SKILL.md`、`README.md` 与 `AGENTS.md` 开发记忆文档。
   - 在 `README.md` 常见问题排查中补充 **CC Switch** 覆盖 `config.toml` 导致 `Ultrafast` 消失的根因与永久修复方法（更新 `~/.cc-switch/cc-switch.db` 中的 `common_config_codex` / Codex 通用配置）。
   - 为 `--launch` 启动器新增 `ensure_ultrafast_config()` 自愈逻辑：每次通过快捷方式启动时，若 `~/.codex/config.toml` 中的 `model_catalog_json` 或 `[features]` 的 `fast_mode` / `ultrafast_mode` 被切站工具移除，自动补回后再拉起应用。
   - 修复 Microsoft Store `26.1201.5006.0` 更新后自动同步预检失败（`webview_fast_custom: 0`）：适配 `PAzX -> G4w3 -> mGK9` 新包装调用链，并为 `ipV4` 的 `W6` 查询补充 `{fast: true, ultrafast: true}` 回退。
