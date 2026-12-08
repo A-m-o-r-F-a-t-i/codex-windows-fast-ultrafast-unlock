@@ -908,6 +908,8 @@ def ensure_ultrafast_config():
             add_lines.append("fast_mode = true\n")
         if not re.search(r"^\s*ultrafast_mode\s*=", feat_body, re.M):
             add_lines.append("ultrafast_mode = true\n")
+        if not use_ultrafast_catalog and not re.search(r"^\s*api_key_model_discovery\s*=", feat_body, re.M):
+            add_lines.append("api_key_model_discovery = true\n")
         if add_lines:
             txt = txt[: m_feat.end()] + "".join(add_lines) + txt[m_feat.end() :]
             changed = True
