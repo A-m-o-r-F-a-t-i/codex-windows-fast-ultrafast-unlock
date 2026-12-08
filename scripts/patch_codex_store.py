@@ -166,7 +166,18 @@ def safe_remove_patched_dir(path: str):
                     os.unlink(p)
 
     _clean(path)
-    os.rmdir(path)
+    try:
+        if os.path.abspath(os.getcwd()).lower().startswith(os.path.abspath(path).lower()):
+            os.chdir(os.path.dirname(os.path.abspath(path)))
+    except OSError:
+        pass
+    for _ in range(5):
+        try:
+            os.rmdir(path)
+            return
+        except PermissionError:
+            time.sleep(0.3)
+    # If another process still holds a handle on the empty root dir, leave the empty dir to be reused.
 
 
 def create_junction(dst_dir: str, target_dir: str):
@@ -260,6 +271,16 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
                 f'{m.group("method")}={acc}?.authMethod??null'
             )
             modified = modified[: m.start()] + repl + modified[m.end() :]
+            rx_w6 = re.compile(
+                rf'(?P<res>{IDENT})=(?P<flag>{IDENT})&&!(?P<loading>{IDENT})&&null!=(?P<data>{IDENT})\?\(0,(?P<mod>{IDENT})\.W6\)\((?P=data)\):null'
+            )
+            m_w6 = rx_w6.search(modified)
+            if m_w6:
+                repl_w6 = (
+                    f'{m_w6.group("res")}={m_w6.group("flag")}&&!{m_w6.group("loading")}?'
+                    f'(null!={m_w6.group("data")}?(0,{m_w6.group("mod")}.W6)({m_w6.group("data")}):{{fast:!0,ultrafast:!0}}):null'
+                )
+                modified = modified[: m_w6.start()] + repl_w6 + modified[m_w6.end() :]
             stats["webview_fast_ui"].append(rel_path)
 
     if "Failed to read service tier" in modified:
@@ -279,6 +300,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             r"(?P<module>PAzX)(?:\((?P<args1>[^)]*)\)|:\s*\(?function\((?P<args2>[^)]*)\))\{",
             modified,
         )
+        gm = re.search(r"(?P<module>G4w3)(?:\([^)]*\)|:\s*\(?function\([^)]*\))\{", modified)
         if rm and sm:
             r_end = _js_block_end(modified, rm.end() - 1)
             s_end = _js_block_end(modified, sm.end() - 1)
@@ -295,12 +317,12 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
                 )
                 sm_args = sm.group("args1") or sm.group("args2")
                 loader = sm_args.split(",")[-1].strip()
-                imp = re.search(
+                imp_direct = re.search(
                     rf'(?P<alias>{IDENT})={re.escape(loader)}\("mGK9"\)',
                     modified[sm.start() : s_end],
                 )
-                if r_sig and r_null and imp:
-                    alias = imp.group("alias")
+                if r_sig and r_null and imp_direct:
+                    alias = imp_direct.group("alias")
                     calls = list(
                         re.finditer(
                             rf"\(0,{re.escape(alias)}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
@@ -323,6 +345,65 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
                         for s_i, e_i, rep_s in sorted(edits, reverse=True):
                             modified = modified[:s_i] + rep_s + modified[e_i:]
                         stats["webview_fast_custom"].append(rel_path)
+                elif r_sig and r_null and gm:
+                    g_end = _js_block_end(modified, gm.end() - 1)
+                    imp_g = re.search(
+                        rf'(?P<alias>{IDENT})={re.escape(loader)}\("G4w3"\)',
+                        modified[sm.start() : s_end],
+                    )
+                    if g_end is not None and imp_g:
+                        g_body = modified[gm.end() : g_end]
+                        g_sig = re.search(
+                            rf"q:async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{",
+                            g_body,
+                        )
+                        g_imp_m = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("mGK9"\)', g_body)
+                        g_imp_w = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("eWgO"\)', g_body)
+                        s_calls = list(
+                            re.finditer(
+                                rf"\(0,{re.escape(imp_g.group('alias'))}\.q\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+                                s_body,
+                            )
+                        )
+                        if g_sig and g_imp_m and g_imp_w and len(s_calls) == 1:
+                            m_calls = list(
+                                re.finditer(
+                                    rf"\(0,{re.escape(g_imp_m.group('alias'))}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+                                    g_body,
+                                )
+                            )
+                            w6_ret = re.search(
+                                rf"return [A-Za-z0-9_$]+\.query\.setData\([^)]+\),(?P<ret>\(0,{re.escape(g_imp_w.group('alias'))}\.W6\)\((?P<res>{IDENT})\))",
+                                g_body,
+                            )
+                            if len(m_calls) == 1 and w6_ret:
+                                allow = "__codexAllowCustomProvider"
+                                resp = r_null.group("response")
+                                acc = r_null.group("account")
+                                res_var = w6_ret.group("res")
+                                edits = [
+                                    (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
+                                    (
+                                        rm.end() + r_null.start(),
+                                        rm.end() + r_null.end(),
+                                        f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
+                                    ),
+                                    (gm.end() + g_sig.end() - 2, gm.end() + g_sig.end() - 2, f",{allow}=!1"),
+                                    (
+                                        gm.end() + m_calls[0].end() - 1,
+                                        gm.end() + m_calls[0].end() - 1,
+                                        f",{allow}",
+                                    ),
+                                    (
+                                        gm.end() + w6_ret.start("ret"),
+                                        gm.end() + w6_ret.end("ret"),
+                                        f'null!={res_var}?{w6_ret.group("ret")}:{{fast:!0,ultrafast:!0}}',
+                                    ),
+                                    (sm.end() + s_calls[0].end() - 1, sm.end() + s_calls[0].end() - 1, ",!0"),
+                                ]
+                                for s_i, e_i, rep_s in sorted(edits, reverse=True):
+                                    modified = modified[:s_i] + rep_s + modified[e_i:]
+                                stats["webview_fast_custom"].append(rel_path)
 
     if "readServiceTier(" in modified:
         rx_saved = re.compile(
@@ -729,7 +810,7 @@ def create_auto_sync_shortcut(exe_path: str):
         "$s = $ws.CreateShortcut($lnk); "
         f"$s.TargetPath = '{pythonw}'; "
         f"$s.Arguments = '\"{script_abs}\" --launch'; "
-        f"$s.WorkingDirectory = '{DST_ROOT}'; "
+        f"$s.WorkingDirectory = '{os.path.dirname(DST_ROOT)}'; "
         f"$s.IconLocation = '{exe_path},0'; "
         "$s.Description = 'ChatGPT Codex (Auto-Sync Patched Fast + Ultrafast)'; "
         "$s.Save(); Write-Output $lnk"
