@@ -50,7 +50,6 @@ DST_ROOT = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-P
 SYNC_META_FILE = ".store-sync.json"
 SYNC_LOG_PATH = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-Patched-sync.log")
 CATALOG_OUT = os.path.join(os.environ["USERPROFILE"], ".codex", "models_catalog_ultrafast.json")
-CUSTOM_CATALOG_OUT = os.path.join(os.environ["USERPROFILE"], ".codex", "models_catalog_custom.json")
 
 
 def _version_tuple(pkg_full_name: str):
@@ -850,60 +849,12 @@ def _load_catalog_slugs(catalog_path: str) -> set[str]:
         return set()
 
 
-def _build_dedup_custom_catalog(current_model: str) -> bool:
-    """Deduplicate models_cache.json by display_name when a custom relay exposes aliases."""
-    cache_path = os.path.join(os.path.expanduser("~"), ".codex", "models_cache.json")
-    if not os.path.isfile(cache_path):
-        return False
-    try:
-        data = json.load(open(cache_path, encoding="utf-8"))
-        models = data.get("models", [])
-    except Exception:
-        return False
-    if not isinstance(models, list) or not models:
-        return False
-    slugs = {str(m.get("slug", "")) for m in models if m.get("slug")}
-    if current_model and current_model not in slugs:
-        return False
-
-    groups: dict[str, list[dict]] = {}
-    order: list[str] = []
-    for m in models:
-        slug = str(m.get("slug") or "")
-        if not slug:
-            continue
-        key = str(m.get("display_name") or slug).strip().lower()
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(m)
-
-    if all(len(v) == 1 for v in groups.values()):
-        return False
-
-    deduped = []
-    for key in order:
-        candidates = groups[key]
-        chosen = next((c for c in candidates if c.get("slug") == current_model), None)
-        if chosen is None:
-            chosen = next((c for c in candidates if str(c.get("slug", "")).islower()), candidates[0])
-        deduped.append(chosen)
-
-    try:
-        with open(CUSTOM_CATALOG_OUT, "w", encoding="utf-8") as f:
-            json.dump({"models": deduped}, f, ensure_ascii=False, indent=2)
-        return True
-    except OSError:
-        return False
-
-
 def ensure_ultrafast_config():
     """Auto-heal model_catalog_json and [features] flags in ~/.codex/config.toml if stripped.
 
     Skip/remove models_catalog_ultrafast.json when the configured `model` is a non-GPT/custom
     model not present in the catalog, otherwise codex.exe overrides models_cache.json with the
-    GPT-only catalog and falls back to GPT models. If models_cache.json contains duplicate
-    display_name aliases from a custom relay, emit a deduplicated models_catalog_custom.json.
+    GPT-only catalog and falls back to GPT models.
     """
     cfg_path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
     if not os.path.isfile(cfg_path) or not os.path.isfile(CATALOG_OUT):
@@ -914,40 +865,25 @@ def ensure_ultrafast_config():
         return
 
     changed = False
+    cat_escaped = CATALOG_OUT.replace("\\", "\\\\")
     m_model = re.search(r'^\s*model\s*=\s*["\']([^"\']+)["\']', txt, re.M)
     current_model = m_model.group(1).strip() if m_model else ""
     catalog_slugs = _load_catalog_slugs(CATALOG_OUT)
     use_ultrafast_catalog = (not current_model) or (current_model in catalog_slugs)
 
-    target_cat = None
-    if use_ultrafast_catalog:
-        target_cat = CATALOG_OUT
-    elif _build_dedup_custom_catalog(current_model):
-        target_cat = CUSTOM_CATALOG_OUT
-
     m_cat = re.search(r'^\s*model_catalog_json\s*=\s*["\']([^"\']+)["\']\s*\r?\n?', txt, re.M)
-    managed_cats = {
-        os.path.normcase(os.path.normpath(CATALOG_OUT)),
-        os.path.normcase(os.path.normpath(CUSTOM_CATALOG_OUT)),
-    }
-    if target_cat:
-        cat_escaped = target_cat.replace("\\", "\\\\")
-        ins = f'model_catalog_json = "{cat_escaped}"\n'
+    if use_ultrafast_catalog:
         if not m_cat:
             m_sec = re.search(r"^\s*\[", txt, re.M)
+            ins = f'model_catalog_json = "{cat_escaped}"\n'
             if m_sec:
                 txt = txt[: m_sec.start()] + ins + txt[m_sec.start() :]
             else:
                 txt = ins + txt
             changed = True
-        else:
-            configured_cat = os.path.normcase(os.path.normpath(m_cat.group(1).replace("\\\\", "\\")))
-            if configured_cat in managed_cats and configured_cat != os.path.normcase(os.path.normpath(target_cat)):
-                txt = txt[: m_cat.start()] + ins + txt[m_cat.end() :]
-                changed = True
     elif m_cat:
         configured_cat = os.path.normcase(os.path.normpath(m_cat.group(1).replace("\\\\", "\\")))
-        if configured_cat in managed_cats:
+        if configured_cat == os.path.normcase(os.path.normpath(CATALOG_OUT)):
             txt = txt[: m_cat.start()] + txt[m_cat.end() :]
             changed = True
 
