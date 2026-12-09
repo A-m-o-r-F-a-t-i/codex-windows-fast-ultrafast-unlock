@@ -66,7 +66,7 @@ node .\scripts\verify_wire_tiers.js
   有两层原因：
   1. `models_catalog_ultrafast.json` 仅包含内置的 14 个 GPT 模型，若 `config.toml` 仍指向该目录，`codex.exe` 会忽略中转站模型列表；
   2. Codex Desktop（`26.1201+`）在无 ChatGPT 登录态下启动时，会通过 `experimentalFeature/enablement/set` 向 `codex.exe` 下发 `api_key_model_discovery: false`，导致 `codex.exe` 禁用 API Key `/v1/models` 模型发现并回退内置 GPT 模型。
-  - **解决**：`patch_codex_store.py --launch` 的 `ensure_ultrafast_config()` 已自动处理——当检测到 `config.toml` 的 `model` 不在 `models_catalog_ultrafast.json` 中时，会跳过/移除 `model_catalog_json`、在 `[features]` 下自动补齐 `api_key_model_discovery = true`（优先级高于桌面端运行时下发），并清理不含当前模型的陈旧 `models_cache.codex_work_desktop.json`；切回 GPT 模型时自动恢复 `model_catalog_json`。
+  - **解决**：`patch_codex_store.py --launch` 的 `ensure_ultrafast_config()` 已自动处理——当检测到 `config.toml` 的 `model` 不在 `models_catalog_ultrafast.json` 中时，会在 `[features]` 下自动补齐 `api_key_model_discovery = true`（优先级高于桌面端运行时下发）、清理不含当前模型的陈旧 `models_cache.codex_work_desktop.json`；若中转站 `/v1/models` 返回多个同名别名导致列表重复（如多个 `DeepSeek V4.1 Flash`），会自动按 `display_name` 去重生成 `~/.codex/models_catalog_custom.json` 并令 `model_catalog_json` 指向它（若切换新站尚未缓存当前模型，则临时移除 `model_catalog_json` 让其自动发现）；切回 GPT 模型时自动恢复 `models_catalog_ultrafast.json`。
 - **双击桌面快捷方式后后台有进程但无窗口**：
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
@@ -76,6 +76,7 @@ node .\scripts\verify_wire_tiers.js
 > 本仓库不使用 GitHub Releases 发行版形式，每次更新均直接记录于下方 `README.md` 更新记录中。
 
 - **2026-12-09**
+  - 新增非 GPT 自定义中转站模型列表去重：`ensure_ultrafast_config()` 检测到 `models_cache.json` 中存在同名 `display_name` 别名（如中转站同时返回 `DeepSeek-V4.1-Flash` / `deepseek-flash` / `deepseek-v4.1-flash`）时，自动按 `display_name` 去重（优先保留当前配置 `model`）生成 `~/.codex/models_catalog_custom.json` 并接入 `model_catalog_json`。
   - 修复 Codex Desktop（`26.1201+`）在无登录模式下启动时下发 `experimentalFeature/enablement/set`（`api_key_model_discovery: false`）导致非 GPT 模型回退内置 GPT 模型的问题：`ensure_ultrafast_config()` 在使用非 GPT 模型时自动补齐 `[features] api_key_model_discovery = true`，已通过 CDP 实机验证界面正常显示 `DeepSeek V4.1 Flash`。
 - **2026-12-08**
   - 修复非 GPT / 自定义模型（如 `deepseek-flash`）与 `models_catalog_ultrafast.json` 及桌面端专属缓存 `models_cache.codex_work_desktop.json` 的冲突：`ensure_ultrafast_config()` 在启动时会校验 `config.toml` 当前 `model` 是否属于 `models_catalog_ultrafast.json`，若为非 GPT 模型则跳过注入并自动移除该 `model_catalog_json` 行，同时清理不含当前模型的陈旧 `models_cache.codex_work_desktop.json`；同步更新 `SKILL.md`、`README.md` 与 `AGENTS.md` 开发记忆文档。
