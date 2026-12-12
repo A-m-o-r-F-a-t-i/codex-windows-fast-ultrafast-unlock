@@ -437,6 +437,15 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m2.start()] + repl + modified[m2.end() :]
             stats["webview_exec_st"].append(rel_path)
 
+    if "ultraFullAccessConfirm" in modified:
+        rx_ultra_fa = re.compile(
+            rf'if\(!(?P<full>{IDENT})\|\|"ultra"!==(?P<next>{IDENT})\|\|"ultra"===(?P<prev>{IDENT})\)return (?P<ret>{IDENT}\({IDENT}\));'
+        )
+        m_ufa = rx_ultra_fa.search(modified)
+        if m_ufa:
+            modified = modified[: m_ufa.start()] + f'return {m_ufa.group("ret")};' + modified[m_ufa.end() :]
+            stats["webview_ultra_fa_bypass"].append(rel_path)
+
     return modified
 
 
@@ -470,6 +479,15 @@ def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
             )
             modified = modified[: m2.start()] + repl + modified[m2.end() :]
             stats["app_exec_st"].append(rel_path)
+    if "ultraFullAccessConfirm" in modified:
+        rx_ultra_fa = re.compile(
+            rf'if\(!(?P<full>{IDENT})\|\|"ultra"!==(?P<next>{IDENT})\|\|"ultra"===(?P<prev>{IDENT})\)return (?P<ret>{IDENT}\({IDENT}\));'
+        )
+        m_ufa = rx_ultra_fa.search(modified)
+        if m_ufa:
+            modified = modified[: m_ufa.start()] + f'return {m_ufa.group("ret")};' + modified[m_ufa.end() :]
+            stats["webview_ultra_fa_bypass"].append(rel_path)
+
     return modified
 
 
@@ -498,6 +516,7 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
                             b"serviceTierAccess",
                             b"Failed to read service tier",
                             b"readServiceTier(",
+                            b"ultraFullAccessConfirm",
                         )
                     ):
                         txt = raw.decode("utf-8")
@@ -832,6 +851,7 @@ def _new_stats():
         "webview_fast_custom": [],
         "webview_saved_st": [],
         "webview_exec_st": [],
+        "webview_ultra_fa_bypass": [],
         "app_saved_st": [],
         "app_exec_st": [],
     }
