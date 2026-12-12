@@ -2,7 +2,7 @@
 
 在 Windows Microsoft Store 版 ChatGPT / Codex 桌面端（`26.1123+`）下，配合自定义中转 + API Key 使用时，默认界面不显示 **Fast**（`priority`）和 **Ultrafast**（`ultrafast`）档位，请求也不会带上对应 `service_tier`。
 
-这个脚本在不登录 ChatGPT 账号、不改 `WindowsApps` 原包、不重新签名的前提下，通过 NTFS 目录联接（Junction）和硬链接生成一份只占用约 400 MB 额外空间的副本（原包约 1.65 GB），解锁前端/后端的档位限制、支持 **Persistent（持续模式）** 推理档位、自动屏蔽「完整访问权限下切换 Ultra」的重复确认弹窗（`ultraFullAccessConfirm`），并创建一个支持 Store 更新后自动重打补丁的桌面快捷方式。
+这个脚本在不登录 ChatGPT 账号、不改 `WindowsApps` 原包、不重新签名的前提下，通过 NTFS 目录联接（Junction）和硬链接生成一份只占用约 400 MB 额外空间的副本（原包约 1.65 GB），解锁前端/后端的档位限制、自动屏蔽「完整访问权限下切换 Ultra」的重复确认弹窗（`ultraFullAccessConfirm`），并创建一个支持 Store 更新后自动重打补丁的桌面快捷方式。
 
 > **AI 协作建议**：若使用 AI Agent 协助执行、调试或适配 Store 新版本，**建议使用 Gemini 模型**。GPT 系列模型容易将本地修改 ASAR / 校验哈希的操作误判为危险操作而拒绝执行。
 
@@ -70,8 +70,8 @@ node .\scripts\verify_wire_tiers.js
 - **双击桌面快捷方式后后台有进程但无窗口**：
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
-- **中转站新增模型（如 `gpt-6.3-astra`）未显示或缺少 `Persistent` 持续模式**：
-  由于标准 `/v1/models` 接口不返回 Codex 专用元数据（`supported_reasoning_levels`、`service_tiers` 等），`patch_codex_store.py` 在构建与 `--launch` 启动时（15 分钟缓存节流）会自动读取 `~/.codex/config.toml` 当前激活 `model_provider` 的 `<base_url>/models` 并合入新增的 `gpt-*` 模型，同时仅针对 `gpt-6.3-astra` 注入 `persistent` 推理等级并在 `[desktop] enabled-reasoning-efforts` 中补入 `"persistent"`。
+- **中转站新增模型（如 `gpt-6.3-astra`）未显示**：
+  由于标准 `/v1/models` 接口不返回 Codex 专用元数据（`supported_reasoning_levels`、`service_tiers` 等），`patch_codex_store.py` 在构建与 `--launch` 启动时（15 分钟缓存节流）会自动读取 `~/.codex/config.toml` 当前激活 `model_provider` 的 `<base_url>/models` 并合入新增的 `gpt-*` 模型。
 - **Store 更新后自动同步失败时无法打开应用**：
   `--launch` 启用了优雅降级：若新版本导致签名校验失败，弹窗中点击 **是（Yes）** 可直接启动官方原版 Store 应用，不阻塞日常使用。
 
@@ -82,7 +82,7 @@ node .\scripts\verify_wire_tiers.js
 - **2026-12-13**
   - 新增 `webview_ultra_fa_bypass` 补丁：彻底屏蔽在「完整访问权限（Full access）」模式下每次切换至 `Ultra` 推理强度时弹出的 `是否启用 Ultra 搭配完整访问权限？`（`ultraFullAccessConfirm`）确认弹窗，直接应用选择。
   - **鲁棒性加固**：`patch_app_js` 去除文件名过滤，仅按代码特征匹配；`_patch_fast_custom_provider` 新增动态模块 ID 发现兜底（不依赖写死的 `PAzX`/`G4w3`/`mGK9`/`eWgO`，已通过 9/9 模拟改名测试）；`webview_ultra_fa_bypass` 改为非致命可选补丁；`--launch` 同步失败时提供一键直启官方原版 Store 应用的优雅降级弹窗。
-  - 仅针对 `gpt-6.3-astra`（`GPT-6.3-Astra`）在 `models_catalog_ultrafast.json` 中注入 `persistent`（持续模式）推理等级，并在 `ensure_ultrafast_config()` 中自动将 `"persistent"` 补入 `~/.codex/config.toml` 的 `[desktop] enabled-reasoning-efforts`；中文环境下自动写入 `Ultrafast` 中文描述。
+  - 中文环境下自动在 `models_catalog_ultrafast.json` 中写入 `Ultrafast` 中文描述。
   - 适配 Store `26.1209.2770.0+` 中 `app.asar` 的带哈希文件名分包（如 `app-server-host-240-<hash>.js`），并动态清理对应的 `.owl-cjs-cache` 条目。
   - 新增通用的 `/v1/models` 自动同步逻辑：从 `~/.codex/config.toml` 动态读取当前激活的 `model_provider` 的 `base_url` 与 Token（不写死任何中转站地址），在构建及 `--launch` 启动时（15 分钟缓存节流）自动将上游新增的 GPT 模型（如 `gpt-6.3-astra`）合入 `models_catalog_ultrafast.json`。
 - **2026-12-09**

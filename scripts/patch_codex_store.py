@@ -799,16 +799,6 @@ def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> i
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
-        if mid.lower() == "gpt-6.3-astra":
-            efforts = tpl.get("supported_reasoning_levels") or []
-            if not any(e.get("effort") == "persistent" for e in efforts):
-                efforts.append(
-                    {
-                        "effort": "persistent",
-                        "description": "Keep working on long-running tasks",
-                    }
-                )
-                tpl["supported_reasoning_levels"] = efforts
         models.insert(0, tpl)
         existing.add(mid)
         added += 1
@@ -885,16 +875,6 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if ast and "ultrafast" not in ast:
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
-        if str(m.get("slug", "")).lower() == "gpt-6.3-astra":
-            efforts = m.get("supported_reasoning_levels") or []
-            if not any(e.get("effort") == "persistent" for e in efforts):
-                efforts.append(
-                    {
-                        "effort": "persistent",
-                        "description": "Keep working on long-running tasks",
-                    }
-                )
-                m["supported_reasoning_levels"] = efforts
     if not dry_run:
         base_url, token = _read_active_provider_endpoint()
         if base_url:
@@ -1212,17 +1192,6 @@ def ensure_ultrafast_config():
         if add_lines:
             txt = txt[: m_feat.end()] + "".join(add_lines) + txt[m_feat.end() :]
             changed = True
-
-    m_eff = re.search(r'(^\s*enabled-reasoning-efforts\s*=\s*\[)([^\]]*)(\])', txt, re.M)
-    if m_eff and '"persistent"' not in m_eff.group(2) and "'persistent'" not in m_eff.group(2):
-        inner = m_eff.group(2)
-        if "\n" in inner:
-            new_inner = inner.rstrip() + '\n    "persistent",\n'
-        else:
-            sep = ", " if inner.strip() else ""
-            new_inner = inner.rstrip() + f'{sep}"persistent"'
-        txt = txt[: m_eff.start(2)] + new_inner + txt[m_eff.end(2) :]
-        changed = True
 
     if changed:
         try:
