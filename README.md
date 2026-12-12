@@ -77,7 +77,7 @@ node .\scripts\verify_wire_tiers.js
 
 - **2026-12-13**
   - 新增 `webview_ultra_fa_bypass` 补丁：彻底屏蔽在「完整访问权限（Full access）」模式下每次切换至 `Ultra` 推理强度时弹出的 `是否启用 Ultra 搭配完整访问权限？`（`ultraFullAccessConfirm`）确认弹窗，直接应用选择。
-  - 仅针对 `gpt-6.3*`（如 `GPT-6.3-Astra`）在 `models_catalog_ultrafast.json` 中注入 `persistent`（持续模式）推理等级，并在 `ensure_ultrafast_config()` 中自动将 `"persistent"` 补入 `~/.codex/config.toml` 的 `[desktop] enabled-reasoning-efforts`；中文环境下自动写入 `Ultrafast` 中文描述。
+  - 仅针对 `gpt-6.3-astra`（`GPT-6.3-Astra`）在 `models_catalog_ultrafast.json` 中注入 `persistent`（持续模式）推理等级，并在 `ensure_ultrafast_config()` 中自动将 `"persistent"` 补入 `~/.codex/config.toml` 的 `[desktop] enabled-reasoning-efforts`；中文环境下自动写入 `Ultrafast` 中文描述。
   - 适配 Store `26.1209.2770.0+` 中 `app.asar` 的带哈希文件名分包（如 `app-server-host-240-<hash>.js`），并动态清理对应的 `.owl-cjs-cache` 条目。
   - 新增通用的 `/v1/models` 自动同步逻辑：从 `~/.codex/config.toml` 动态读取当前激活的 `model_provider` 的 `base_url` 与 Token（不写死任何中转站地址），在构建及 `--launch` 启动时（15 分钟缓存节流）自动将上游新增的 GPT 模型（如 `gpt-6.3-astra`）合入 `models_catalog_ultrafast.json`。
 - **2026-12-09**

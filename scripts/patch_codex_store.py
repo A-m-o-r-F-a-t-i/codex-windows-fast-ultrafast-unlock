@@ -728,7 +728,7 @@ def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> i
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
-        if mid.lower().startswith("gpt-6.3"):
+        if mid.lower() == "gpt-6.3-astra":
             efforts = tpl.get("supported_reasoning_levels") or []
             if not any(e.get("effort") == "persistent" for e in efforts):
                 efforts.append(
@@ -814,7 +814,7 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if ast and "ultrafast" not in ast:
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
-        if str(m.get("slug", "")).lower().startswith("gpt-6.3"):
+        if str(m.get("slug", "")).lower() == "gpt-6.3-astra":
             efforts = m.get("supported_reasoning_levels") or []
             if not any(e.get("effort") == "persistent" for e in efforts):
                 efforts.append(
