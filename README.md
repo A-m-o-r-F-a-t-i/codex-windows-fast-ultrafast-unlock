@@ -87,7 +87,7 @@ node .\scripts\verify_wire_tiers.js
   - 中文环境下自动在 `models_catalog_ultrafast.json` 中写入 `Ultrafast` 中文描述。
   - **解锁设置中的「持续模式（Persistent mode）」开关**：仅在 `models_catalog_ultrafast.json` 中为 `gpt-6.3-astra` 补充 `persistent` 能力声明（不强改 `config.toml`），并通过 `webview_persistent_gate` + `webview_persistent_toggle` 移除设置页 `3693343337` Statsig 门控与无登录态 `disabled` 限制，可在 **ChatGPT 设置 → 常规** 中手动自由开关。
   - 适配 Store `26.1209.2770.0+` 中 `app.asar` 的带哈希文件名分包（如 `app-server-host-240-<hash>.js`），并动态清理对应的 `.owl-cjs-cache` 条目。
-  - 新增通用的 `/v1/models` 自动同步逻辑：从 `~/.codex/config.toml` 动态读取当前激活的 `model_provider` 的 `base_url` 与 Token（不写死任何中转站地址），在构建及 `--launch` 启动时（15 分钟缓存节流）自动将上游新增的 GPT 模型（如 `gpt-6.3-astra`）合入 `models_catalog_ultrafast.json`。
+  - 新增通用的 `/v1/models` 自动同步逻辑：从 `~/.codex/config.toml` 动态读取当前激活的 `model_provider` 的 `base_url` 与 Token（不写死任何中转站地址），在构建及 `--launch` 启动时（15 分钟缓存节流；拉取失败不删旧数据且不写入冷却戳）自动同步上游新增与下线的 `gpt-*` 模型（保留 `codex.exe` 内置模型，上游下线的非内置模型同步移除）。
 - **2026-12-09**
   - 修复 Codex Desktop（`26.1201+`）在无登录模式下启动时下发 `experimentalFeature/enablement/set`（`api_key_model_discovery: false`）导致非 GPT 模型回退内置 GPT 模型的问题：`ensure_ultrafast_config()` 在使用非 GPT 模型时自动补齐 `[features] api_key_model_discovery = true`，已通过 CDP 实机验证界面正常显示 `DeepSeek V4.1 Flash`。
 - **2026-12-08**

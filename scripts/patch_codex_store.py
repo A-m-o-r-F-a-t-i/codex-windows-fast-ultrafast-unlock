@@ -822,11 +822,26 @@ def _pick_template_model(models: list[dict], slug: str) -> dict | None:
     return copy.deepcopy(candidates[0])
 
 
-def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> int:
-    """Add any new GPT-family models advertised by the active provider's /v1/models endpoint."""
+def _sync_provider_models_into_catalog(
+    obj: dict, provider_ids: list[str], removable_slugs: set[str] | None = None
+) -> tuple[int, int, list[str]]:
+    """Sync GPT-family models from active provider /v1/models (adding new ones and pruning removed ones)."""
     models = obj.get("models", [])
+    provider_set = set(provider_ids)
+    removed = 0
+    if removable_slugs:
+        kept = []
+        for m in models:
+            slug = m.get("slug")
+            if slug in removable_slugs and slug not in provider_set:
+                removed += 1
+            else:
+                kept.append(m)
+        models = kept
+
     existing = {m.get("slug") for m in models if m.get("slug")}
     added = 0
+    added_slugs = []
     for mid in provider_ids:
         if not mid.lower().startswith("gpt-") or mid in existing:
             continue
@@ -849,13 +864,30 @@ def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> i
                 tpl["supported_reasoning_levels"] = efforts
         models.insert(0, tpl)
         existing.add(mid)
+        added_slugs.append(mid)
         added += 1
     obj["models"] = models
-    return added
+    return added, removed, added_slugs
+
+
+def _read_embedded_model_slugs(codex_exe: str) -> set[str]:
+    if not os.path.isfile(codex_exe):
+        return set()
+    try:
+        data = open(codex_exe, "rb").read()
+        marker = data.find(b'"service_tiers"')
+        if marker == -1:
+            return set()
+        start = data.rfind(b'"models":', 0, marker)
+        brace = data.rfind(b"{", max(0, start - 30), start)
+        obj, _ = json.JSONDecoder().raw_decode(data[brace : brace + 3_000_000].decode("utf-8", errors="replace"))
+        return {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")}
+    except Exception:
+        return set()
 
 
 def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -> int:
-    """Periodically sync new GPT models from active provider /v1/models into models_catalog_ultrafast.json."""
+    """Periodically sync GPT models from active provider /v1/models into models_catalog_ultrafast.json."""
     if not os.path.isfile(catalog_path):
         return 0
     base_url, token = _read_active_provider_endpoint()
@@ -863,31 +895,42 @@ def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -
         return 0
     stamp_path = catalog_path + ".sync-stamp.json"
     now = time.time()
+    prev_synced = set()
     try:
         if os.path.isfile(stamp_path):
             st = json.load(open(stamp_path, encoding="utf-8"))
+            prev_synced = set(st.get("synced_slugs") or [])
             if st.get("base_url") == base_url and (now - float(st.get("ts", 0))) < max_age_sec:
                 return 0
     except Exception:
         pass
 
     provider_ids = _fetch_provider_model_ids(base_url, token)
-    try:
-        with open(stamp_path, "w", encoding="utf-8") as sf:
-            json.dump({"base_url": base_url, "ts": now, "count": len(provider_ids)}, sf)
-    except OSError:
-        pass
     if not provider_ids:
-        return 0
+        return 0  # Do not prune or write cooldown stamp on network/fetch failure
 
     try:
         obj = json.load(open(catalog_path, encoding="utf-8"))
-        added = _merge_provider_models_into_catalog(obj, provider_ids)
-        if added > 0:
+        builtin_slugs = _read_embedded_model_slugs(os.path.join(DST_ROOT, "resources", "codex.exe"))
+        if builtin_slugs:
+            removable = {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")} - builtin_slugs
+        else:
+            removable = prev_synced
+
+        added, removed, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, removable_slugs=removable)
+        provider_set = set(provider_ids)
+        new_synced = sorted((prev_synced & provider_set) | set(added_slugs))
+        try:
+            with open(stamp_path, "w", encoding="utf-8") as sf:
+                json.dump({"base_url": base_url, "ts": now, "count": len(provider_ids), "synced_slugs": new_synced}, sf)
+        except OSError:
+            pass
+
+        if added > 0 or removed > 0:
             with open(catalog_path, "w", encoding="utf-8") as f:
                 json.dump(obj, f, indent=2, ensure_ascii=False)
-            _log_sync(f"Synced {added} new provider model(s) from {base_url} into {catalog_path}")
-        return added
+            _log_sync(f"Synced provider models from {base_url}: +{added}, -{removed}")
+        return added + removed
     except Exception:
         return 0
 
@@ -938,7 +981,12 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if base_url:
             provider_ids = _fetch_provider_model_ids(base_url, token)
             if provider_ids:
-                _merge_provider_models_into_catalog(obj, provider_ids)
+                _, _, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids)
+                try:
+                    with open(out_path + ".sync-stamp.json", "w", encoding="utf-8") as sf:
+                        json.dump({"base_url": base_url, "ts": time.time(), "count": len(provider_ids), "synced_slugs": sorted(added_slugs)}, sf)
+                except OSError:
+                    pass
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, ensure_ascii=False)
