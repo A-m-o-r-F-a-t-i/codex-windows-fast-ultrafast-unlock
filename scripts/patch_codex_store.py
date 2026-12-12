@@ -590,6 +590,24 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
     return old_hash, new_hash, len(replacements)
 
 
+def _is_zh_locale() -> bool:
+    cfg_path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "rb") as f:
+                cfg = tomllib.load(f)
+            loc = str((cfg.get("desktop") or {}).get("localeOverride") or "")
+            if loc.lower().startswith("zh"):
+                return True
+            if loc:
+                return False
+        except Exception:
+            pass
+    try:
+        lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        return (lang_id & 0x3FF) == 0x04
+    except Exception:
+        return False
 def _format_display_name(slug: str) -> str:
     parts = slug.split("-")
     out = []
@@ -746,6 +764,11 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
     decoder = json.JSONDecoder()
     obj, _ = decoder.raw_decode(data[brace : brace + 3_000_000].decode("utf-8", errors="replace"))
     added = 0
+    uf_desc = (
+        "提供最快的响应，适用于对延迟敏感的任务"
+        if _is_zh_locale()
+        else "The fastest available responses for latency-sensitive work"
+    )
     for m in obj.get("models", []):
         tiers = m.get("service_tiers") or []
         if tiers and not any(t.get("id") == "ultrafast" for t in tiers):
@@ -753,7 +776,7 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
                 {
                     "id": "ultrafast",
                     "name": "Ultrafast",
-                    "description": "The fastest available responses for latency-sensitive work",
+                    "description": uf_desc,
                 }
             )
             m["service_tiers"] = tiers
@@ -762,6 +785,17 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if ast and "ultrafast" not in ast:
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
+        efforts = m.get("supported_reasoning_levels") or []
+        if any(e.get("effort") == "ultra" for e in efforts) and not any(
+            e.get("effort") == "persistent" for e in efforts
+        ):
+            efforts.append(
+                {
+                    "effort": "persistent",
+                    "description": "Keep working on long-running tasks",
+                }
+            )
+            m["supported_reasoning_levels"] = efforts
     if not dry_run:
         base_url, token = _read_active_provider_endpoint()
         if base_url:
@@ -1078,6 +1112,17 @@ def ensure_ultrafast_config():
         if add_lines:
             txt = txt[: m_feat.end()] + "".join(add_lines) + txt[m_feat.end() :]
             changed = True
+
+    m_eff = re.search(r'(^\s*enabled-reasoning-efforts\s*=\s*\[)([^\]]*)(\])', txt, re.M)
+    if m_eff and '"persistent"' not in m_eff.group(2) and "'persistent'" not in m_eff.group(2):
+        inner = m_eff.group(2)
+        if "\n" in inner:
+            new_inner = inner.rstrip() + '\n    "persistent",\n'
+        else:
+            sep = ", " if inner.strip() else ""
+            new_inner = inner.rstrip() + f'{sep}"persistent"'
+        txt = txt[: m_eff.start(2)] + new_inner + txt[m_eff.end(2) :]
+        changed = True
 
     if changed:
         try:
