@@ -728,6 +728,16 @@ def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> i
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
+        if mid.lower().startswith("gpt-6.3"):
+            efforts = tpl.get("supported_reasoning_levels") or []
+            if not any(e.get("effort") == "persistent" for e in efforts):
+                efforts.append(
+                    {
+                        "effort": "persistent",
+                        "description": "Keep working on long-running tasks",
+                    }
+                )
+                tpl["supported_reasoning_levels"] = efforts
         models.insert(0, tpl)
         existing.add(mid)
         added += 1
@@ -804,17 +814,16 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if ast and "ultrafast" not in ast:
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
-        efforts = m.get("supported_reasoning_levels") or []
-        if any(e.get("effort") == "ultra" for e in efforts) and not any(
-            e.get("effort") == "persistent" for e in efforts
-        ):
-            efforts.append(
-                {
-                    "effort": "persistent",
-                    "description": "Keep working on long-running tasks",
-                }
-            )
-            m["supported_reasoning_levels"] = efforts
+        if str(m.get("slug", "")).lower().startswith("gpt-6.3"):
+            efforts = m.get("supported_reasoning_levels") or []
+            if not any(e.get("effort") == "persistent" for e in efforts):
+                efforts.append(
+                    {
+                        "effort": "persistent",
+                        "description": "Keep working on long-running tasks",
+                    }
+                )
+                m["supported_reasoning_levels"] = efforts
     if not dry_run:
         base_url, token = _read_active_provider_endpoint()
         if base_url:
