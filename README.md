@@ -70,6 +70,10 @@ node .\scripts\verify_wire_tiers.js
 - **双击桌面快捷方式后后台有进程但无窗口**：
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
+- **中转站新增模型（如 `gpt-6.3-astra`）未显示或缺少 `Persistent` 持续模式**：
+  由于标准 `/v1/models` 接口不返回 Codex 专用元数据（`supported_reasoning_levels`、`service_tiers` 等），`patch_codex_store.py` 在构建与 `--launch` 启动时（15 分钟缓存节流）会自动读取 `~/.codex/config.toml` 当前激活 `model_provider` 的 `<base_url>/models` 并合入新增的 `gpt-*` 模型，同时仅针对 `gpt-6.3-astra` 注入 `persistent` 推理等级并在 `[desktop] enabled-reasoning-efforts` 中补入 `"persistent"`。
+- **Store 更新后自动同步失败时无法打开应用**：
+  `--launch` 启用了优雅降级：若新版本导致签名校验失败，弹窗中点击 **是（Yes）** 可直接启动官方原版 Store 应用，不阻塞日常使用。
 
 ## 更新记录（Changelog）
 
