@@ -6,6 +6,8 @@
 
 > **AI 协作建议**：若使用 AI Agent 协助执行、调试或适配 Store 新版本，**建议使用 Gemini 模型**。GPT 系列模型容易将本地修改 ASAR / 校验哈希的操作误判为危险操作而拒绝执行。
 
+![Codex Fast / Ultrafast & Persistent 效果预览](./assets/preview.jpg)
+
 ## 环境要求
 
 - Windows 10 / 11，已安装 Microsoft Store 版 `OpenAI.Codex`（`26.1123+`）
