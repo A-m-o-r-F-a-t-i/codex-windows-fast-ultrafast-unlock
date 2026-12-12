@@ -823,21 +823,32 @@ def _pick_template_model(models: list[dict], slug: str) -> dict | None:
 
 
 def _sync_provider_models_into_catalog(
-    obj: dict, provider_ids: list[str], removable_slugs: set[str] | None = None
+    obj: dict, provider_ids: list[str], builtin_slugs: set[str] | None = None
 ) -> tuple[int, int, list[str]]:
-    """Sync GPT-family models from active provider /v1/models (adding new ones and pruning removed ones)."""
+    """Sync GPT-family models from active provider /v1/models (showing only upstream-supported models)."""
     models = obj.get("models", [])
     provider_set = set(provider_ids)
+    builtin = builtin_slugs or set()
+    changed_vis = 0
     removed = 0
-    if removable_slugs:
-        kept = []
-        for m in models:
-            slug = m.get("slug")
-            if slug in removable_slugs and slug not in provider_set:
-                removed += 1
-            else:
+    kept = []
+    for m in models:
+        slug = m.get("slug")
+        if slug in provider_set:
+            if str(slug).lower().startswith("gpt-") and m.get("visibility") != "list":
+                m["visibility"] = "list"
+                changed_vis += 1
+            kept.append(m)
+        elif m.get("visibility") == "list":
+            if not builtin or slug in builtin:
+                m["visibility"] = "hide"
+                changed_vis += 1
                 kept.append(m)
-        models = kept
+            else:
+                removed += 1
+        else:
+            kept.append(m)
+    models = kept
 
     existing = {m.get("slug") for m in models if m.get("slug")}
     added = 0
@@ -867,7 +878,7 @@ def _sync_provider_models_into_catalog(
         added_slugs.append(mid)
         added += 1
     obj["models"] = models
-    return added, removed, added_slugs
+    return added + changed_vis, removed, added_slugs
 
 
 def _read_embedded_model_slugs(codex_exe: str) -> set[str]:
@@ -912,12 +923,7 @@ def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -
     try:
         obj = json.load(open(catalog_path, encoding="utf-8"))
         builtin_slugs = _read_embedded_model_slugs(os.path.join(DST_ROOT, "resources", "codex.exe"))
-        if builtin_slugs:
-            removable = {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")} - builtin_slugs
-        else:
-            removable = prev_synced
-
-        added, removed, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, removable_slugs=removable)
+        added, removed, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, builtin_slugs=builtin_slugs)
         provider_set = set(provider_ids)
         new_synced = sorted((prev_synced & provider_set) | set(added_slugs))
         try:
@@ -981,7 +987,8 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if base_url:
             provider_ids = _fetch_provider_model_ids(base_url, token)
             if provider_ids:
-                _, _, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids)
+                builtin_slugs = {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")}
+                _, _, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, builtin_slugs=builtin_slugs)
                 try:
                     with open(out_path + ".sync-stamp.json", "w", encoding="utf-8") as sf:
                         json.dump({"base_url": base_url, "ts": time.time(), "count": len(provider_ids), "synced_slugs": sorted(added_slugs)}, sf)
