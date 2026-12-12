@@ -39,6 +39,9 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
+import urllib.request
+import ssl
 import winreg
 import xml.etree.ElementTree as ET
 
@@ -439,7 +442,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
 
 def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
     modified = text
-    if rel_path.endswith("app-server-host.js"):
+    if "app-server-host" in os.path.basename(rel_path):
         rx_saved = re.compile(
             rf'return (?P<resp>{IDENT})\.account\?\.type==="chatgpt"\|\|(?P=resp)\.account\?\.type==="amazonBedrock"(?=\}})'
         )
@@ -511,7 +514,8 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
             src_f.seek(data_base + int(v["offset"]))
             cache_obj = json.loads(src_f.read(int(v["size"])).decode("utf-8"))
             changed_cache = False
-            for k in list(patch_json_cache):
+            cache_targets = set(patch_json_cache) | set(replacements.keys())
+            for k in list(cache_targets):
                 if k in cache_obj:
                     del cache_obj[k]
                     changed_cache = True
@@ -519,6 +523,16 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
                 replacements[".owl-cjs-cache.json"] = json.dumps(
                     cache_obj, separators=(",", ":")
                 ).encode("utf-8")
+
+        # Also drop any per-file .owl-cjs-cache entries for patched files
+        for p in list(replacements.keys()):
+            c_rel = f"{p}.owl-cjs-cache"
+            parts = c_rel.split("/")
+            cur = hdr
+            for seg in parts[:-1]:
+                cur = cur.get("files", {}).get(seg, {})
+            if parts[-1] in cur.get("files", {}):
+                del cur["files"][parts[-1]]
 
         write_plan = []
         cur_offset = 0
@@ -576,6 +590,152 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
     return old_hash, new_hash, len(replacements)
 
 
+def _format_display_name(slug: str) -> str:
+    parts = slug.split("-")
+    out = []
+    for p in parts:
+        if p.lower() == "gpt":
+            out.append("GPT")
+        elif p[:1].isalpha():
+            out.append(p[:1].upper() + p[1:])
+        else:
+            out.append(p)
+    return "-".join(out)
+
+
+def _read_active_provider_endpoint():
+    """Read active model_provider base_url + bearer token from ~/.codex/config.toml (never hardcoded)."""
+    cfg_path = os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+    if not os.path.isfile(cfg_path):
+        return None, None
+    try:
+        with open(cfg_path, "rb") as f:
+            cfg = tomllib.load(f)
+    except Exception:
+        return None, None
+
+    prov_name = cfg.get("model_provider")
+    providers = cfg.get("model_providers") or {}
+    prov = providers.get(prov_name) if prov_name else None
+    if not isinstance(prov, dict):
+        return None, None
+
+    base_url = (prov.get("base_url") or "").strip()
+    if not base_url:
+        return None, None
+
+    token = (prov.get("experimental_bearer_token") or "").strip()
+    if not token and prov.get("env_key"):
+        token = os.environ.get(str(prov["env_key"]), "").strip()
+    if not token:
+        auth_path = os.path.join(os.path.expanduser("~"), ".codex", "auth.json")
+        if os.path.isfile(auth_path):
+            try:
+                auth_obj = json.load(open(auth_path, encoding="utf-8"))
+                token = str(auth_obj.get("OPENAI_API_KEY") or "").strip()
+            except Exception:
+                pass
+    return base_url, token
+
+
+def _fetch_provider_model_ids(base_url: str, token: str, timeout: float = 4.0) -> list[str]:
+    """Query <base_url>/models using system proxy/urllib without failing the launch if offline."""
+    url = base_url.rstrip("/")
+    if not url.endswith("/models"):
+        url = f"{url}/models"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "codex-unlock/1.0"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    ids = []
+    for item in payload.get("data", []) if isinstance(payload, dict) else []:
+        mid = item.get("id") if isinstance(item, dict) else None
+        if isinstance(mid, str) and mid.strip():
+            ids.append(mid.strip())
+    return ids
+
+
+def _pick_template_model(models: list[dict], slug: str) -> dict | None:
+    """Pick the best-matching GPT template model in catalog (preferring same variant like astra/sol)."""
+    import copy
+
+    variant = slug.rsplit("-", 1)[-1].lower() if "-" in slug else ""
+    candidates = [m for m in models if str(m.get("slug", "")).startswith("gpt-") and m.get("visibility") == "list"]
+    if not candidates:
+        candidates = [m for m in models if str(m.get("slug", "")).startswith("gpt-")]
+    if not candidates:
+        return None
+    if variant:
+        for m in candidates:
+            if str(m.get("slug", "")).lower().endswith(f"-{variant}"):
+                return copy.deepcopy(m)
+    return copy.deepcopy(candidates[0])
+
+
+def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> int:
+    """Add any new GPT-family models advertised by the active provider's /v1/models endpoint."""
+    models = obj.get("models", [])
+    existing = {m.get("slug") for m in models if m.get("slug")}
+    added = 0
+    for mid in provider_ids:
+        if not mid.lower().startswith("gpt-") or mid in existing:
+            continue
+        tpl = _pick_template_model(models, mid)
+        if not tpl:
+            continue
+        tpl["slug"] = mid
+        tpl["display_name"] = _format_display_name(mid)
+        tpl["visibility"] = "list"
+        tpl["priority"] = 0
+        models.insert(0, tpl)
+        existing.add(mid)
+        added += 1
+    obj["models"] = models
+    return added
+
+
+def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -> int:
+    """Periodically sync new GPT models from active provider /v1/models into models_catalog_ultrafast.json."""
+    if not os.path.isfile(catalog_path):
+        return 0
+    base_url, token = _read_active_provider_endpoint()
+    if not base_url:
+        return 0
+    stamp_path = catalog_path + ".sync-stamp.json"
+    now = time.time()
+    try:
+        if os.path.isfile(stamp_path):
+            st = json.load(open(stamp_path, encoding="utf-8"))
+            if st.get("base_url") == base_url and (now - float(st.get("ts", 0))) < max_age_sec:
+                return 0
+    except Exception:
+        pass
+
+    provider_ids = _fetch_provider_model_ids(base_url, token)
+    try:
+        with open(stamp_path, "w", encoding="utf-8") as sf:
+            json.dump({"base_url": base_url, "ts": now, "count": len(provider_ids)}, sf)
+    except OSError:
+        pass
+    if not provider_ids:
+        return 0
+
+    try:
+        obj = json.load(open(catalog_path, encoding="utf-8"))
+        added = _merge_provider_models_into_catalog(obj, provider_ids)
+        if added > 0:
+            with open(catalog_path, "w", encoding="utf-8") as f:
+                json.dump(obj, f, indent=2, ensure_ascii=False)
+            _log_sync(f"Synced {added} new provider model(s) from {base_url} into {catalog_path}")
+        return added
+    except Exception:
+        return 0
+
+
 def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=False):
     data = open(codex_exe, "rb").read()
     marker = data.find(b'"service_tiers"')
@@ -603,6 +763,11 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
     if not dry_run:
+        base_url, token = _read_active_provider_endpoint()
+        if base_url:
+            provider_ids = _fetch_provider_model_ids(base_url, token)
+            if provider_ids:
+                _merge_provider_models_into_catalog(obj, provider_ids)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, ensure_ascii=False)
@@ -949,6 +1114,7 @@ def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list)
         exe_path = os.path.join(DST_ROOT, exe_name)
 
     if not skip_catalog:
+        sync_provider_models_to_catalog(CATALOG_OUT)
         ensure_ultrafast_config()
 
     # Spawn detached so launcher exits immediately
