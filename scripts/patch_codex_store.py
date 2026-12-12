@@ -515,6 +515,24 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
         else:
             _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
 
+    if "3693343337" in modified:
+        rx_pgate = re.compile(
+            rf'(?P<lhs>{IDENT}=t\({IDENT}\.{IDENT}\))&&t\("search"==={IDENT}\?{IDENT}\.{IDENT}:{IDENT}\.{IDENT},"3693343337"\)'
+        )
+        m_pg = rx_pgate.search(modified)
+        if m_pg:
+            modified = modified[: m_pg.start()] + m_pg.group("lhs") + modified[m_pg.end() :]
+            stats["webview_persistent_gate"].append(rel_path)
+
+    if 'has("persistent")' in modified:
+        rx_ptog = re.compile(
+            rf'(checked:{IDENT}\.has\("persistent"\),disabled:{IDENT})\|\|!{IDENT}(?=,onChange:)'
+        )
+        m_pt = rx_ptog.search(modified)
+        if m_pt:
+            modified = modified[: m_pt.start()] + m_pt.group(1) + modified[m_pt.end() :]
+            stats["webview_persistent_toggle"].append(rel_path)
+
     return modified
 
 
@@ -559,6 +577,24 @@ def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
         else:
             _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
 
+    if "3693343337" in modified:
+        rx_pgate = re.compile(
+            rf'(?P<lhs>{IDENT}=t\({IDENT}\.{IDENT}\))&&t\("search"==={IDENT}\?{IDENT}\.{IDENT}:{IDENT}\.{IDENT},"3693343337"\)'
+        )
+        m_pg = rx_pgate.search(modified)
+        if m_pg:
+            modified = modified[: m_pg.start()] + m_pg.group("lhs") + modified[m_pg.end() :]
+            stats["webview_persistent_gate"].append(rel_path)
+
+    if 'has("persistent")' in modified:
+        rx_ptog = re.compile(
+            rf'(checked:{IDENT}\.has\("persistent"\),disabled:{IDENT})\|\|!{IDENT}(?=,onChange:)'
+        )
+        m_pt = rx_ptog.search(modified)
+        if m_pt:
+            modified = modified[: m_pt.start()] + m_pt.group(1) + modified[m_pt.end() :]
+            stats["webview_persistent_toggle"].append(rel_path)
+
     return modified
 
 
@@ -588,6 +624,8 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
                             b"Failed to read service tier",
                             b"readServiceTier(",
                             b"ultraFullAccessConfirm",
+                            b"3693343337",
+                            b'has("persistent")',
                         )
                     ):
                         txt = raw.decode("utf-8")
@@ -799,6 +837,16 @@ def _merge_provider_models_into_catalog(obj: dict, provider_ids: list[str]) -> i
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
+        if mid.lower() == "gpt-6.3-astra":
+            efforts = tpl.get("supported_reasoning_levels") or []
+            if not any(e.get("effort") == "persistent" for e in efforts):
+                efforts.append(
+                    {
+                        "effort": "persistent",
+                        "description": "Keep working on long-running tasks",
+                    }
+                )
+                tpl["supported_reasoning_levels"] = efforts
         models.insert(0, tpl)
         existing.add(mid)
         added += 1
@@ -875,6 +923,16 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         if ast and "ultrafast" not in ast:
             ast.append("ultrafast")
             m["additional_speed_tiers"] = ast
+        if str(m.get("slug", "")).lower() == "gpt-6.3-astra":
+            efforts = m.get("supported_reasoning_levels") or []
+            if not any(e.get("effort") == "persistent" for e in efforts):
+                efforts.append(
+                    {
+                        "effort": "persistent",
+                        "description": "Keep working on long-running tasks",
+                    }
+                )
+                m["supported_reasoning_levels"] = efforts
     if not dry_run:
         base_url, token = _read_active_provider_endpoint()
         if base_url:
@@ -912,6 +970,8 @@ def _new_stats():
         "webview_saved_st": [],
         "webview_exec_st": [],
         "webview_ultra_fa_bypass": [],
+        "webview_persistent_gate": [],
+        "webview_persistent_toggle": [],
         "app_saved_st": [],
         "app_exec_st": [],
     }

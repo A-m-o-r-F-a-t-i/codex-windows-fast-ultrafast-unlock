@@ -83,6 +83,7 @@ node .\scripts\verify_wire_tiers.js
   - 新增 `webview_ultra_fa_bypass` 补丁：彻底屏蔽在「完整访问权限（Full access）」模式下每次切换至 `Ultra` 推理强度时弹出的 `是否启用 Ultra 搭配完整访问权限？`（`ultraFullAccessConfirm`）确认弹窗，直接应用选择。
   - **鲁棒性加固**：`patch_app_js` 去除文件名过滤，仅按代码特征匹配；`_patch_fast_custom_provider` 新增动态模块 ID 发现兜底（不依赖写死的 `PAzX`/`G4w3`/`mGK9`/`eWgO`，已通过 9/9 模拟改名测试）；`webview_ultra_fa_bypass` 改为非致命可选补丁；`--launch` 同步失败时提供一键直启官方原版 Store 应用的优雅降级弹窗。
   - 中文环境下自动在 `models_catalog_ultrafast.json` 中写入 `Ultrafast` 中文描述。
+  - **解锁设置中的「持续模式（Persistent mode）」开关**：仅在 `models_catalog_ultrafast.json` 中为 `gpt-6.3-astra` 补充 `persistent` 能力声明（不强改 `config.toml`），并通过 `webview_persistent_gate` + `webview_persistent_toggle` 移除设置页 `3693343337` Statsig 门控与无登录态 `disabled` 限制，可在 **ChatGPT 设置 → 常规** 中手动自由开关。
   - 适配 Store `26.1209.2770.0+` 中 `app.asar` 的带哈希文件名分包（如 `app-server-host-240-<hash>.js`），并动态清理对应的 `.owl-cjs-cache` 条目。
   - 新增通用的 `/v1/models` 自动同步逻辑：从 `~/.codex/config.toml` 动态读取当前激活的 `model_provider` 的 `base_url` 与 Token（不写死任何中转站地址），在构建及 `--launch` 启动时（15 分钟缓存节流）自动将上游新增的 GPT 模型（如 `gpt-6.3-astra`）合入 `models_catalog_ultrafast.json`。
 - **2026-12-09**
