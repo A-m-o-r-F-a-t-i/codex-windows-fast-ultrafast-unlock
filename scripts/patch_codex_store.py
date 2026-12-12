@@ -255,6 +255,181 @@ def _js_block_end(content: str, opening_brace: int):
     return None
 
 
+def _find_module_match(content: str, mod_id: str):
+    return re.search(
+        rf"(?<![A-Za-z0-9_$])(?P<module>{re.escape(mod_id)})(?:\((?P<args1>[^)]*)\)|:\s*\(?function\((?P<args2>[^)]*)\))\{{",
+        content,
+    )
+
+
+def _find_enclosing_module(content: str, anchor_pos: int):
+    """Locate the module definition enclosing anchor_pos when module IDs are renamed."""
+    js_kw = {"catch", "while", "switch", "function", "return", "async", "typeof", "await"}
+    rx_mod = re.compile(
+        r"(?:^|[,{;])(?P<module>[A-Za-z0-9_$]{3,8})(?:\((?P<args1>[^)]*)\)|:\s*\(?function\((?P<args2>[^)]*)\))\{"
+    )
+    candidates = [
+        m
+        for m in rx_mod.finditer(content, 0, anchor_pos)
+        if anchor_pos - m.start() < 20000 and m.group("module") not in js_kw
+    ]
+    for m in reversed(candidates):
+        end = _js_block_end(content, m.end() - 1)
+        if end is not None and m.end() <= anchor_pos <= end:
+            return m, end
+    return None, None
+
+
+def _patch_fast_custom_provider(modified: str, rel_path: str, stats: dict) -> str:
+    """Unlock custom/API-key provider in Failed-to-read-service-tier chain, with dynamic module ID fallback."""
+    sm = _find_module_match(modified, "PAzX")
+    s_end = _js_block_end(modified, sm.end() - 1) if sm else None
+    if not sm or s_end is None or "Failed to read service tier" not in modified[sm.start() : s_end]:
+        anchor = modified.find("Failed to read service tier")
+        if anchor != -1:
+            sm, s_end = _find_enclosing_module(modified, anchor)
+    if not sm or s_end is None:
+        return modified
+
+    s_body = modified[sm.end() : s_end]
+    sm_args = (sm.group("args1") or sm.group("args2") or "").strip()
+    if not sm_args:
+        return modified
+    loader = sm_args.split(",")[-1].strip()
+
+    # Try known direct module ID first, then dynamic discovery from `loader("...")` calls
+    rm = _find_module_match(modified, "mGK9")
+    gm = _find_module_match(modified, "G4w3")
+    imp_direct = re.search(rf'(?P<alias>{IDENT})={re.escape(loader)}\("mGK9"\)', modified[sm.start() : s_end])
+    imp_g = re.search(rf'(?P<alias>{IDENT})={re.escape(loader)}\("G4w3"\)', modified[sm.start() : s_end])
+
+    if not imp_direct and not imp_g:
+        # Dynamic fallback: find await (0,<alias>.<fn>)(scope,host) inside s_body
+        m_call = re.search(
+            rf"await \(0,(?P<alias>{IDENT})\.(?P<fn>{IDENT})\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+            s_body,
+        )
+        if m_call:
+            calias = m_call.group("alias")
+            m_imp = re.search(
+                rf'(?P<alias>{re.escape(calias)})={re.escape(loader)}\("(?P<mod>[A-Za-z0-9_$]+)"\)',
+                modified[sm.start() : s_end],
+            )
+            if m_imp:
+                target_id = m_imp.group("mod")
+                cand = _find_module_match(modified, target_id)
+                if cand:
+                    c_end = _js_block_end(modified, cand.end() - 1)
+                    c_body = modified[cand.end() : c_end] if c_end is not None else ""
+                    if "requiresOpenaiAuth" in c_body or ".account;if(null==" in c_body:
+                        rm = cand
+                        imp_direct = m_imp
+                    elif ".W6)(" in c_body:
+                        gm = cand
+                        imp_g = m_imp
+                        # Discover inner mGK9-equivalent module inside g_body
+                        for m_sub in re.finditer(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("(?P<mod>[A-Za-z0-9_$]+)"\)', c_body):
+                            sub_cand = _find_module_match(modified, m_sub.group("mod"))
+                            if sub_cand:
+                                sub_end = _js_block_end(modified, sub_cand.end() - 1)
+                                sub_body = modified[sub_cand.end() : sub_end] if sub_end is not None else ""
+                                if ".account;if(null==" in sub_body:
+                                    rm = sub_cand
+                                    break
+
+    if not rm:
+        return modified
+    r_end = _js_block_end(modified, rm.end() - 1)
+    if r_end is None:
+        return modified
+    r_body = modified[rm.end() : r_end]
+    r_sig = re.search(rf"(?P<alias>\bs):async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{", r_body)
+    r_null = re.search(
+        rf"var (?P<account>{IDENT})=(?P<response>{IDENT})\.account;if\(null==(?P=account)\)return null;",
+        r_body,
+    )
+    if not (r_sig and r_null):
+        return modified
+
+    if imp_direct:
+        alias = imp_direct.group("alias")
+        calls = list(re.finditer(rf"\(0,{re.escape(alias)}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)", s_body))
+        if len(calls) == 1:
+            allow = "__codexAllowCustomProvider"
+            resp = r_null.group("response")
+            acc = r_null.group("account")
+            edits = [
+                (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
+                (
+                    rm.end() + r_null.start(),
+                    rm.end() + r_null.end(),
+                    f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
+                ),
+                (sm.end() + calls[0].end() - 1, sm.end() + calls[0].end() - 1, ",!0"),
+            ]
+            for s_i, e_i, rep_s in sorted(edits, reverse=True):
+                modified = modified[:s_i] + rep_s + modified[e_i:]
+            stats["webview_fast_custom"].append(rel_path)
+    elif gm and imp_g:
+        g_end = _js_block_end(modified, gm.end() - 1)
+        if g_end is not None:
+            g_body = modified[gm.end() : g_end]
+            g_sig = re.search(rf"q:async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{", g_body)
+            rm_id = rm.group("module")
+            g_imp_m = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("{re.escape(rm_id)}"\)', g_body)
+            g_imp_w = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("eWgO"\)', g_body)
+            if not g_imp_w:
+                # Dynamic fallback for W6 helper module
+                m_w6_call = re.search(rf"\(0,(?P<alias>{IDENT})\.W6\)\(", g_body)
+                if m_w6_call:
+                    g_imp_w = re.search(
+                        rf'(?P<alias>{re.escape(m_w6_call.group("alias"))})=[A-Za-z0-9_$]+\("[^"]+"\)',
+                        g_body,
+                    )
+            s_calls = list(
+                re.finditer(
+                    rf"\(0,{re.escape(imp_g.group('alias'))}\.q\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+                    s_body,
+                )
+            )
+            if g_sig and g_imp_m and g_imp_w and len(s_calls) == 1:
+                m_calls = list(
+                    re.finditer(
+                        rf"\(0,{re.escape(g_imp_m.group('alias'))}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
+                        g_body,
+                    )
+                )
+                w6_ret = re.search(
+                    rf"return [A-Za-z0-9_$]+\.query\.setData\([^)]+\),(?P<ret>\(0,{re.escape(g_imp_w.group('alias'))}\.W6\)\((?P<res>{IDENT})\))",
+                    g_body,
+                )
+                if len(m_calls) == 1 and w6_ret:
+                    allow = "__codexAllowCustomProvider"
+                    resp = r_null.group("response")
+                    acc = r_null.group("account")
+                    res_var = w6_ret.group("res")
+                    edits = [
+                        (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
+                        (
+                            rm.end() + r_null.start(),
+                            rm.end() + r_null.end(),
+                            f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
+                        ),
+                        (gm.end() + g_sig.end() - 2, gm.end() + g_sig.end() - 2, f",{allow}=!1"),
+                        (gm.end() + m_calls[0].end() - 1, gm.end() + m_calls[0].end() - 1, f",{allow}"),
+                        (
+                            gm.end() + w6_ret.start("ret"),
+                            gm.end() + w6_ret.end("ret"),
+                            f'null!={res_var}?{w6_ret.group("ret")}:{{fast:!0,ultrafast:!0}}',
+                        ),
+                        (sm.end() + s_calls[0].end() - 1, sm.end() + s_calls[0].end() - 1, ",!0"),
+                    ]
+                    for s_i, e_i, rep_s in sorted(edits, reverse=True):
+                        modified = modified[:s_i] + rep_s + modified[e_i:]
+                    stats["webview_fast_custom"].append(rel_path)
+    return modified
+
+
 def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
     modified = text
 
@@ -298,115 +473,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m.start()] + repl + modified[m.end() :]
             stats["webview_fast_req"].append(rel_path)
 
-        rm = re.search(r"(?P<module>mGK9)(?:\([^)]*\)|:\s*\(?function\([^)]*\))\{", modified)
-        sm = re.search(
-            r"(?P<module>PAzX)(?:\((?P<args1>[^)]*)\)|:\s*\(?function\((?P<args2>[^)]*)\))\{",
-            modified,
-        )
-        gm = re.search(r"(?P<module>G4w3)(?:\([^)]*\)|:\s*\(?function\([^)]*\))\{", modified)
-        if rm and sm:
-            r_end = _js_block_end(modified, rm.end() - 1)
-            s_end = _js_block_end(modified, sm.end() - 1)
-            if r_end is not None and s_end is not None:
-                r_body = modified[rm.end() : r_end]
-                s_body = modified[sm.end() : s_end]
-                r_sig = re.search(
-                    rf"(?P<alias>\bs):async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{",
-                    r_body,
-                )
-                r_null = re.search(
-                    rf"var (?P<account>{IDENT})=(?P<response>{IDENT})\.account;if\(null==(?P=account)\)return null;",
-                    r_body,
-                )
-                sm_args = sm.group("args1") or sm.group("args2")
-                loader = sm_args.split(",")[-1].strip()
-                imp_direct = re.search(
-                    rf'(?P<alias>{IDENT})={re.escape(loader)}\("mGK9"\)',
-                    modified[sm.start() : s_end],
-                )
-                if r_sig and r_null and imp_direct:
-                    alias = imp_direct.group("alias")
-                    calls = list(
-                        re.finditer(
-                            rf"\(0,{re.escape(alias)}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
-                            s_body,
-                        )
-                    )
-                    if len(calls) == 1:
-                        allow = "__codexAllowCustomProvider"
-                        resp = r_null.group("response")
-                        acc = r_null.group("account")
-                        edits = [
-                            (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
-                            (
-                                rm.end() + r_null.start(),
-                                rm.end() + r_null.end(),
-                                f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
-                            ),
-                            (sm.end() + calls[0].end() - 1, sm.end() + calls[0].end() - 1, ",!0"),
-                        ]
-                        for s_i, e_i, rep_s in sorted(edits, reverse=True):
-                            modified = modified[:s_i] + rep_s + modified[e_i:]
-                        stats["webview_fast_custom"].append(rel_path)
-                elif r_sig and r_null and gm:
-                    g_end = _js_block_end(modified, gm.end() - 1)
-                    imp_g = re.search(
-                        rf'(?P<alias>{IDENT})={re.escape(loader)}\("G4w3"\)',
-                        modified[sm.start() : s_end],
-                    )
-                    if g_end is not None and imp_g:
-                        g_body = modified[gm.end() : g_end]
-                        g_sig = re.search(
-                            rf"q:async function\((?P<scope>{IDENT}),(?P<host>{IDENT})\)\{{",
-                            g_body,
-                        )
-                        g_imp_m = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("mGK9"\)', g_body)
-                        g_imp_w = re.search(rf'(?P<alias>{IDENT})=[A-Za-z0-9_$]+\("eWgO"\)', g_body)
-                        s_calls = list(
-                            re.finditer(
-                                rf"\(0,{re.escape(imp_g.group('alias'))}\.q\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
-                                s_body,
-                            )
-                        )
-                        if g_sig and g_imp_m and g_imp_w and len(s_calls) == 1:
-                            m_calls = list(
-                                re.finditer(
-                                    rf"\(0,{re.escape(g_imp_m.group('alias'))}\.s\)\((?P<scope>{IDENT}),(?P<host>{IDENT})\)",
-                                    g_body,
-                                )
-                            )
-                            w6_ret = re.search(
-                                rf"return [A-Za-z0-9_$]+\.query\.setData\([^)]+\),(?P<ret>\(0,{re.escape(g_imp_w.group('alias'))}\.W6\)\((?P<res>{IDENT})\))",
-                                g_body,
-                            )
-                            if len(m_calls) == 1 and w6_ret:
-                                allow = "__codexAllowCustomProvider"
-                                resp = r_null.group("response")
-                                acc = r_null.group("account")
-                                res_var = w6_ret.group("res")
-                                edits = [
-                                    (rm.end() + r_sig.end() - 2, rm.end() + r_sig.end() - 2, f",{allow}=!1"),
-                                    (
-                                        rm.end() + r_null.start(),
-                                        rm.end() + r_null.end(),
-                                        f'var {acc}={resp}.account;if(null=={acc})return {allow}&&{resp}.requiresOpenaiAuth===!1?"apikey":null;',
-                                    ),
-                                    (gm.end() + g_sig.end() - 2, gm.end() + g_sig.end() - 2, f",{allow}=!1"),
-                                    (
-                                        gm.end() + m_calls[0].end() - 1,
-                                        gm.end() + m_calls[0].end() - 1,
-                                        f",{allow}",
-                                    ),
-                                    (
-                                        gm.end() + w6_ret.start("ret"),
-                                        gm.end() + w6_ret.end("ret"),
-                                        f'null!={res_var}?{w6_ret.group("ret")}:{{fast:!0,ultrafast:!0}}',
-                                    ),
-                                    (sm.end() + s_calls[0].end() - 1, sm.end() + s_calls[0].end() - 1, ",!0"),
-                                ]
-                                for s_i, e_i, rep_s in sorted(edits, reverse=True):
-                                    modified = modified[:s_i] + rep_s + modified[e_i:]
-                                stats["webview_fast_custom"].append(rel_path)
+        modified = _patch_fast_custom_provider(modified, rel_path, stats)
 
     if "readServiceTier(" in modified:
         rx_saved = re.compile(
@@ -445,13 +512,15 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
         if m_ufa:
             modified = modified[: m_ufa.start()] + f'return {m_ufa.group("ret")};' + modified[m_ufa.end() :]
             stats["webview_ultra_fa_bypass"].append(rel_path)
+        else:
+            _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
 
     return modified
 
 
 def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
     modified = text
-    if "app-server-host" in os.path.basename(rel_path):
+    if "readServiceTier(" in modified or "amazonBedrock" in modified:
         rx_saved = re.compile(
             rf'return (?P<resp>{IDENT})\.account\?\.type==="chatgpt"\|\|(?P=resp)\.account\?\.type==="amazonBedrock"(?=\}})'
         )
@@ -487,6 +556,8 @@ def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
         if m_ufa:
             modified = modified[: m_ufa.start()] + f'return {m_ufa.group("ret")};' + modified[m_ufa.end() :]
             stats["webview_ultra_fa_bypass"].append(rel_path)
+        else:
+            _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
 
     return modified
 
@@ -1220,10 +1291,33 @@ def main():
             launch_with_auto_sync(link_mode=link_mode, skip_catalog=args.skip_catalog, extra_args=unknown)
         except Exception as exc:
             _log_sync(f"ERROR during auto-sync launch: {exc}")
-            _show_error_box(
-                "ChatGPT Codex (Patched) Auto-Sync Failed",
-                f"Auto-sync failed after Store update:\n\n{exc}\n\nLog: {SYNC_LOG_PATH}",
-            )
+            # Graceful fallback: offer to launch the official Store app directly so the user isn't blocked
+            try:
+                _, store_root = detect_store_package()
+                src_app_dir, exe_name = resolve_app_dir(store_root)
+                official_exe = os.path.join(src_app_dir, exe_name)
+                ans = ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"Auto-sync failed after Store update:\n\n{exc}\n\nLog: {SYNC_LOG_PATH}\n\n"
+                    "Launch the official unpatched Store version directly instead?",
+                    "ChatGPT Codex (Patched) Auto-Sync Failed",
+                    0x14,  # MB_YESNO | MB_ICONERROR
+                )
+                if ans == 6 and os.path.isfile(official_exe):  # IDYES
+                    DETACHED_PROCESS = 0x00000008
+                    CREATE_NEW_PROCESS_GROUP = 0x00000200
+                    subprocess.Popen(
+                        [official_exe, *unknown],
+                        cwd=src_app_dir,
+                        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                        close_fds=True,
+                    )
+                    return
+            except Exception:
+                _show_error_box(
+                    "ChatGPT Codex (Patched) Auto-Sync Failed",
+                    f"Auto-sync failed after Store update:\n\n{exc}\n\nLog: {SYNC_LOG_PATH}",
+                )
             sys.exit(1)
         return
 
