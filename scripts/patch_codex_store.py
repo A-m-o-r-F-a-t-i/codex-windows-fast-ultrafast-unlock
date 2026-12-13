@@ -533,6 +533,43 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m_pt.start()] + m_pt.group(1) + modified[m_pt.end() :]
             stats["webview_persistent_toggle"].append(rel_path)
 
+    if '"connector_openai_codex_document_control"' in modified:
+        m_req = re.search(rf'({IDENT})\("HUHI"\)', modified)
+        m_doc = re.search(rf'({IDENT})="connector_openai_codex_document_control"', modified)
+        m_et = re.search(rf'\{{data:({IDENT})\}}=\(0,({IDENT})\._U\)\({IDENT}\.lb,({IDENT})\);', modified)
+        if m_req and m_doc and m_et:
+            req_fn = m_req.group(1)
+            doc_var = m_doc.group(1)
+            et_var, fo2r_var, host_var = m_et.groups()
+            m_memo = re.search(
+                rf'({IDENT})\[\d+\]!=={re.escape(host_var)}\?\(({IDENT})=\{{hostId:{re.escape(host_var)}\}},[^)]+\):\2=\1\[\d+\];',
+                modified[m_et.end() : m_et.end() + 400],
+            )
+            m_ef = re.search(
+                rf'({IDENT})=({re.escape(et_var)})\?\.find\(({IDENT})\)\?\.isEnabled\?\?!0(?=[,;])',
+                modified,
+            )
+            if m_memo and m_ef and m_doc.end() < m_et.start() and m_et.end() + m_memo.end() <= m_ef.start():
+                s_var = m_memo.group(2)
+                ef_var, _, find_fn = m_ef.groups()
+                memo_abs_end = m_et.end() + m_memo.end()
+                doc_repl = f'{doc_var}="connector_openai_codex_document_control",_b81s={req_fn}("B81s")'
+                hook_ins = f'let{{data:_docCfg}}=(0,{fo2r_var}._U)(_b81s.uV,{s_var});'
+                ef_repl = (
+                    f'{ef_var}={et_var}?.find({find_fn})?.isEnabled'
+                    f'??_docCfg?.config?.apps?.[{doc_var}]?.enabled??!0'
+                )
+                modified = (
+                    modified[: m_doc.start()]
+                    + doc_repl
+                    + modified[m_doc.end() : memo_abs_end]
+                    + hook_ins
+                    + modified[memo_abs_end : m_ef.start()]
+                    + ef_repl
+                    + modified[m_ef.end() :]
+                )
+                stats["webview_doc_control_toggle"].append(rel_path)
+
     return modified
 
 
@@ -595,6 +632,43 @@ def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m_pt.start()] + m_pt.group(1) + modified[m_pt.end() :]
             stats["webview_persistent_toggle"].append(rel_path)
 
+    if '"connector_openai_codex_document_control"' in modified:
+        m_req = re.search(rf'({IDENT})\("HUHI"\)', modified)
+        m_doc = re.search(rf'({IDENT})="connector_openai_codex_document_control"', modified)
+        m_et = re.search(rf'\{{data:({IDENT})\}}=\(0,({IDENT})\._U\)\({IDENT}\.lb,({IDENT})\);', modified)
+        if m_req and m_doc and m_et:
+            req_fn = m_req.group(1)
+            doc_var = m_doc.group(1)
+            et_var, fo2r_var, host_var = m_et.groups()
+            m_memo = re.search(
+                rf'({IDENT})\[\d+\]!=={re.escape(host_var)}\?\(({IDENT})=\{{hostId:{re.escape(host_var)}\}},[^)]+\):\2=\1\[\d+\];',
+                modified[m_et.end() : m_et.end() + 400],
+            )
+            m_ef = re.search(
+                rf'({IDENT})=({re.escape(et_var)})\?\.find\(({IDENT})\)\?\.isEnabled\?\?!0(?=[,;])',
+                modified,
+            )
+            if m_memo and m_ef and m_doc.end() < m_et.start() and m_et.end() + m_memo.end() <= m_ef.start():
+                s_var = m_memo.group(2)
+                ef_var, _, find_fn = m_ef.groups()
+                memo_abs_end = m_et.end() + m_memo.end()
+                doc_repl = f'{doc_var}="connector_openai_codex_document_control",_b81s={req_fn}("B81s")'
+                hook_ins = f'let{{data:_docCfg}}=(0,{fo2r_var}._U)(_b81s.uV,{s_var});'
+                ef_repl = (
+                    f'{ef_var}={et_var}?.find({find_fn})?.isEnabled'
+                    f'??_docCfg?.config?.apps?.[{doc_var}]?.enabled??!0'
+                )
+                modified = (
+                    modified[: m_doc.start()]
+                    + doc_repl
+                    + modified[m_doc.end() : memo_abs_end]
+                    + hook_ins
+                    + modified[memo_abs_end : m_ef.start()]
+                    + ef_repl
+                    + modified[m_ef.end() :]
+                )
+                stats["webview_doc_control_toggle"].append(rel_path)
+
     return modified
 
 
@@ -626,6 +700,7 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
                             b"ultraFullAccessConfirm",
                             b"3693343337",
                             b'has("persistent")',
+                            b'"connector_openai_codex_document_control"',
                         )
                     ):
                         txt = raw.decode("utf-8")
@@ -1044,6 +1119,7 @@ def _new_stats():
         "webview_ultra_fa_bypass": [],
         "webview_persistent_gate": [],
         "webview_persistent_toggle": [],
+        "webview_doc_control_toggle": [],
         "app_saved_st": [],
         "app_exec_st": [],
     }
