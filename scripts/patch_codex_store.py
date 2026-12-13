@@ -822,6 +822,35 @@ def _pick_template_model(models: list[dict], slug: str) -> dict | None:
     return copy.deepcopy(candidates[0])
 
 
+def _apply_model_specific_overrides(m: dict) -> bool:
+    """Apply per-model capability overrides (e.g. gpt-6.3-astra persistent only, no ultrafast)."""
+    slug = str(m.get("slug", "")).lower()
+    if slug != "gpt-6.3-astra":
+        return False
+    changed = False
+    efforts = m.get("supported_reasoning_levels") or []
+    if not any(e.get("effort") == "persistent" for e in efforts):
+        efforts.append(
+            {
+                "effort": "persistent",
+                "description": "Keep working on long-running tasks",
+            }
+        )
+        m["supported_reasoning_levels"] = efforts
+        changed = True
+    tiers = m.get("service_tiers")
+    if isinstance(tiers, list):
+        filtered = [t for t in tiers if t.get("id") != "ultrafast"]
+        if len(filtered) != len(tiers):
+            m["service_tiers"] = filtered
+            changed = True
+    ast = m.get("additional_speed_tiers")
+    if isinstance(ast, list) and "ultrafast" in ast:
+        m["additional_speed_tiers"] = [x for x in ast if x != "ultrafast"]
+        changed = True
+    return changed
+
+
 def _sync_provider_models_into_catalog(
     obj: dict, provider_ids: list[str], builtin_slugs: set[str] | None = None
 ) -> tuple[int, int, list[str]]:
@@ -838,6 +867,8 @@ def _sync_provider_models_into_catalog(
             if str(slug).lower().startswith("gpt-") and m.get("visibility") != "list":
                 m["visibility"] = "list"
                 changed_vis += 1
+            if _apply_model_specific_overrides(m):
+                changed_vis += 1
             kept.append(m)
         elif m.get("visibility") == "list":
             if not builtin or slug in builtin:
@@ -847,6 +878,8 @@ def _sync_provider_models_into_catalog(
             else:
                 removed += 1
         else:
+            if _apply_model_specific_overrides(m):
+                changed_vis += 1
             kept.append(m)
     models = kept
 
@@ -863,16 +896,7 @@ def _sync_provider_models_into_catalog(
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
-        if mid.lower() == "gpt-6.3-astra":
-            efforts = tpl.get("supported_reasoning_levels") or []
-            if not any(e.get("effort") == "persistent" for e in efforts):
-                efforts.append(
-                    {
-                        "effort": "persistent",
-                        "description": "Keep working on long-running tasks",
-                    }
-                )
-                tpl["supported_reasoning_levels"] = efforts
+        _apply_model_specific_overrides(tpl)
         models.insert(0, tpl)
         existing.add(mid)
         added_slugs.append(mid)
@@ -957,31 +981,24 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         else "The fastest available responses for latency-sensitive work"
     )
     for m in obj.get("models", []):
-        tiers = m.get("service_tiers") or []
-        if tiers and not any(t.get("id") == "ultrafast" for t in tiers):
-            tiers.append(
-                {
-                    "id": "ultrafast",
-                    "name": "Ultrafast",
-                    "description": uf_desc,
-                }
-            )
-            m["service_tiers"] = tiers
-            added += 1
-        ast = m.get("additional_speed_tiers") or []
-        if ast and "ultrafast" not in ast:
-            ast.append("ultrafast")
-            m["additional_speed_tiers"] = ast
-        if str(m.get("slug", "")).lower() == "gpt-6.3-astra":
-            efforts = m.get("supported_reasoning_levels") or []
-            if not any(e.get("effort") == "persistent" for e in efforts):
-                efforts.append(
+        is_no_uf = str(m.get("slug", "")).lower() == "gpt-6.3-astra"
+        if not is_no_uf:
+            tiers = m.get("service_tiers") or []
+            if tiers and not any(t.get("id") == "ultrafast" for t in tiers):
+                tiers.append(
                     {
-                        "effort": "persistent",
-                        "description": "Keep working on long-running tasks",
+                        "id": "ultrafast",
+                        "name": "Ultrafast",
+                        "description": uf_desc,
                     }
                 )
-                m["supported_reasoning_levels"] = efforts
+                m["service_tiers"] = tiers
+                added += 1
+            ast = m.get("additional_speed_tiers") or []
+            if ast and "ultrafast" not in ast:
+                ast.append("ultrafast")
+                m["additional_speed_tiers"] = ast
+        _apply_model_specific_overrides(m)
     if not dry_run:
         base_url, token = _read_active_provider_endpoint()
         if base_url:
