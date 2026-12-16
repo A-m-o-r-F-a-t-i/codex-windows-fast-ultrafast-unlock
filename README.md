@@ -19,7 +19,7 @@
 
 > **AI 协作建议**：若使用 AI Agent 协助执行、调试或适配 Store 新版本，**建议使用 Gemini 模型**。GPT 系列模型容易将本地修改 ASAR / 校验哈希的操作误判为危险操作而拒绝执行。
 
-![Codex Fast / Ultrafast & Persistent 效果预览（目前官方尚未支持 6.3 Astra Ultrafast 速度，图片仅演示当前项目的解锁能力）](./assets/preview.jpg)
+![](./assets/preview.jpg)
 
 *Codex Fast / Ultrafast & Persistent 效果预览（目前官方尚未支持 6.3 Astra Ultrafast 速度，图片仅演示当前项目的解锁能力）*
 
