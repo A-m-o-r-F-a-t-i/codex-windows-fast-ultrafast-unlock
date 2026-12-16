@@ -1,8 +1,13 @@
 # codex-windows-fast-ultrafast-unlock
 
-在 Windows Microsoft Store 版 ChatGPT / Codex 桌面端（`26.1123+`）下，配合自定义中转 + API Key 使用时，默认界面不显示 **Fast**（`priority`）和 **Ultrafast**（`ultrafast`）档位，请求也不会带上对应 `service_tier`。
+解锁 Windows 版 ChatGPT / Codex 桌面端（Store `26.1123+`）在 **API 中转站** 模式下的 **Fast**（`priority`）与 **Ultrafast**（`ultrafast`）加速档位前端显示与后端功能。
 
-这个脚本在不登录 ChatGPT 账号、不改 `WindowsApps` 原包、不重新签名的前提下，通过 NTFS 目录联接（Junction）和硬链接生成一份只占用约 400 MB 额外空间的副本（原包约 1.65 GB），解锁前端/后端的档位限制、自动屏蔽「完整访问权限下切换 Ultra」的重复确认弹窗（`ultraFullAccessConfirm`），并创建一个支持 Store 更新后自动重打补丁的桌面快捷方式。
+## 核心特点
+
+- **不改原包、零账号**：不改动 `WindowsApps` 原版安装包，无需登录 ChatGPT 账号或重新签名。
+- **省空间独立副本**：通过 NTFS Junction + 硬链接构建副本，仅占约 424 MB 额外空间（原包约 1.65 GB）。
+- **Store 更新自动重打补丁**：桌面快捷方式启动时自动检测 Store 更新并重打补丁。
+- **基础兼容与可选增强**：默认额外包含非 GPT 模型兼容及无账号 Office 开关回显修复；其余体验增强默认关闭，可通过下方参数按需开启。
 
 > **AI 协作建议**：若使用 AI Agent 协助执行、调试或适配 Store 新版本，**建议使用 Gemini 模型**。GPT 系列模型容易将本地修改 ASAR / 校验哈希的操作误判为危险操作而拒绝执行。
 
@@ -32,7 +37,17 @@ python .\scripts\patch_codex_store.py
 
 默认输出到 `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched`，并在桌面创建 `ChatGPT Codex (Patched).lnk`。之后通过该快捷方式启动即可；如果 Store 更新了原版应用，启动器会自动重打补丁再拉起应用。
 
-如需完整复制文件（不使用 Junction/HardLink），可加 `--copy-all`。
+默认不带额外参数时**仅执行核心 Fast / Ultrafast 解锁与无登录态基础修复**。如需附加个人向/中转站增强，可按需传入以下可选参数（所选参数会自动写入 `.store-sync.json` 与桌面快捷方式，Store 自动更新时也会保持一致）：
+
+| 参数 | 作用说明 |
+| :--- | :--- |
+| `--bypass-ultra-confirm` | 屏蔽「完整访问权限（Full access）」下切 `Ultra` 时的确认弹窗 |
+| `--unlock-persistent` | 解锁设置页 `Persistent mode` 开关及 `gpt-6.3-astra` 特性配置 |
+| `--sync-upstream-models` | 同步当前 `model_provider` 的 `/v1/models` 上游模型列表到目录 |
+| `--no-instant-interrupt` | 强制关闭 `instant_interrupt`（即时打断） |
+| `--capacity-retry` | 开启容量错误自动重试与退避间隔（`[5,15,30,60,120,300]`） |
+| `--all-tweaks` | 一键开启以上全部可选增强 |
+| `--copy-all` | 不使用 Junction/HardLink，改为完整复制文件 |
 
 ### 3. 修改 `~/.codex/config.toml`
 
@@ -73,7 +88,7 @@ node .\scripts\verify_wire_tiers.js
   - 若移动过本技能目录，快捷方式仍指向旧路径会导致 `pythonw.exe` 静默退出；重新运行 `python .\scripts\patch_codex_store.py` 刷新快捷方式即可。
   - 若此前在非交互/沙箱终端内拉起过 `ChatGPT.exe` 测试且未关闭，旧进程会占用 Electron 单实例锁；执行 `taskkill /F /IM ChatGPT.exe` 清理后重新从桌面启动即可。
 - **中转站新增模型（如 `gpt-6.3-astra`）未显示**：
-  由于标准 `/v1/models` 接口不返回 Codex 专用元数据（`supported_reasoning_levels`、`service_tiers` 等），`patch_codex_store.py` 在构建与 `--launch` 启动时（15 分钟缓存节流）会自动读取 `~/.codex/config.toml` 当前激活 `model_provider` 的 `<base_url>/models` 并合入新增的 `gpt-*` 模型。
+  由于标准 `/v1/models` 接口不返回 Codex 专用元数据（`supported_reasoning_levels`、`service_tiers` 等），可在构建时传入 `--sync-upstream-models`（或 `--all-tweaks`）：`patch_codex_store.py` 在构建与 `--launch` 启动时（15 分钟缓存节流）会自动读取 `~/.codex/config.toml` 当前激活 `model_provider` 的 `<base_url>/models` 并合入新增的 `gpt-*` 模型。
 - **Store 更新后自动同步失败时无法打开应用**：
   `--launch` 启用了优雅降级：若新版本导致签名校验失败，弹窗中点击 **是（Yes）** 可直接启动官方原版 Store 应用，不阻塞日常使用。
 
@@ -81,7 +96,11 @@ node .\scripts\verify_wire_tiers.js
 
 > 本仓库不使用 GitHub Releases 发行版形式，每次更新均直接记录于下方 `README.md` 更新记录中。
 
+- **2026-12-16**
+  - **核心解锁与可选增强解耦（默认纯洁，按需开启）**：`patch_codex_store.py` 默认仅执行 Fast / Ultrafast 核心解锁、非 GPT 模型兼容与无登录态稳定性修复；将屏蔽 `Ultra` 确认弹窗（`--bypass-ultra-confirm`）、解锁 `Persistent mode`（`--unlock-persistent`）、上游 `/v1/models` 模型同步（`--sync-upstream-models`）、强制关闭 `instant_interrupt`（`--no-instant-interrupt`）、容量错误自动重试与退避调优（`--capacity-retry`）改为显式可选参数（支持 `--all-tweaks` 一键全开），并自动持久化至 `.store-sync.json` 与桌面快捷方式 `--launch` 参数中。
+  - **代码去重与重建加固**：清理 `patch_app_js` 中冗余的 webview 补丁重复代码；修复重建副本时因 WindowsApps 硬链接只读 ACL 触发 `PermissionError` 的问题（`safe_remove_patched_dir(..., ignore_locked=True)` 原地覆盖 + `link_or_copy_file` 硬链接复用）。
 - **2026-12-13**
+  - 新增 `webview_doc_control_toggle` 修复：无登录态 API Key 模式下读取有效配置 `B81s.uV` 作为回退，使 Settings -> Computer Use 中的 Office 文档控制开关准确反映 `config.toml` 状态。
   - 新增 `webview_ultra_fa_bypass` 补丁：彻底屏蔽在「完整访问权限（Full access）」模式下每次切换至 `Ultra` 推理强度时弹出的 `是否启用 Ultra 搭配完整访问权限？`（`ultraFullAccessConfirm`）确认弹窗，直接应用选择。
   - **鲁棒性加固**：`patch_app_js` 去除文件名过滤，仅按代码特征匹配；`_patch_fast_custom_provider` 新增动态模块 ID 发现兜底（不依赖写死的 `PAzX`/`G4w3`/`mGK9`/`eWgO`，已通过 9/9 模拟改名测试）；`webview_ultra_fa_bypass` 改为非致命可选补丁；`--launch` 同步失败时提供一键直启官方原版 Store 应用的优雅降级弹窗。
   - 中文环境下自动在 `models_catalog_ultrafast.json` 中写入 `Ultrafast` 中文描述。

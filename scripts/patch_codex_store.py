@@ -21,7 +21,8 @@ Key properties:
 
 Usage:
     python patch_codex_store.py --dry-run
-    python patch_codex_store.py              # Build/rebuild link-mode patched copy & shortcut
+    python patch_codex_store.py              # Core Fast+Ultrafast unlock & auto-sync shortcut
+    python patch_codex_store.py --all-tweaks # Include all optional QoL/relay tweaks
     python patch_codex_store.py --copy-all   # Full copy fallback instead of Junction+HardLink
     pythonw patch_codex_store.py --launch    # Auto-sync if Store updated, then launch app
 """
@@ -53,6 +54,30 @@ DST_ROOT = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-P
 SYNC_META_FILE = ".store-sync.json"
 SYNC_LOG_PATH = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "ChatGPT-Codex-Patched-sync.log")
 CATALOG_OUT = os.path.join(os.environ["USERPROFILE"], ".codex", "models_catalog_ultrafast.json")
+
+TWEAK_FLAGS = {
+    "ultra_fa_bypass": "--bypass-ultra-confirm",
+    "persistent_mode": "--unlock-persistent",
+    "sync_upstream_models": "--sync-upstream-models",
+    "no_instant_interrupt": "--no-instant-interrupt",
+    "capacity_retry": "--capacity-retry",
+}
+ALL_TWEAKS = frozenset(TWEAK_FLAGS.keys())
+TWEAK_TOKENS = {
+    "ultra_fa_bypass": (b"ultraFullAccessConfirm",),
+    "persistent_mode": (b"3693343337", b'has("persistent")'),
+    "no_instant_interrupt": (b'"1570710371"',),
+    "capacity_retry": (b"capacityErrorRetries", b"policyCapacityUnavailable"),
+}
+STAT_TO_TWEAK = {
+    "webview_ultra_fa_bypass": "ultra_fa_bypass",
+    "webview_persistent_gate": "persistent_mode",
+    "webview_persistent_toggle": "persistent_mode",
+    "webview_no_instant_interrupt": "no_instant_interrupt",
+    "webview_capacity_retry_delay": "capacity_retry",
+    "webview_capacity_retry_gate": "capacity_retry",
+    "webview_capacity_error_norm": "capacity_retry",
+}
 
 
 def _version_tuple(pkg_full_name: str):
@@ -145,7 +170,7 @@ def _is_reparse_point(path: str) -> bool:
         return False
 
 
-def safe_remove_patched_dir(path: str):
+def safe_remove_patched_dir(path: str, ignore_locked: bool = False):
     """Remove patched dir while unlinking NTFS junctions safely without traversing into WindowsApps."""
     if not os.path.exists(path):
         return
@@ -155,18 +180,34 @@ def safe_remove_patched_dir(path: str):
             p = entry.path
             if _is_reparse_point(p):
                 if entry.is_dir(follow_symlinks=False):
-                    os.rmdir(p)  # removes ONLY the junction point, never target contents
+                    try:
+                        os.rmdir(p)  # removes ONLY the junction point, never target contents
+                    except PermissionError:
+                        if not ignore_locked:
+                            raise
                 else:
-                    os.unlink(p)
+                    try:
+                        os.unlink(p)
+                    except PermissionError:
+                        if not ignore_locked:
+                            raise
             elif entry.is_dir(follow_symlinks=False):
                 _clean(p)
-                os.rmdir(p)
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    if not ignore_locked:
+                        raise
             else:
                 try:
                     os.unlink(p)
                 except PermissionError:
-                    os.chmod(p, stat.S_IWRITE)
-                    os.unlink(p)
+                    try:
+                        os.chmod(p, stat.S_IWRITE)
+                        os.unlink(p)
+                    except PermissionError:
+                        if not ignore_locked:
+                            raise
 
     _clean(path)
     try:
@@ -180,6 +221,10 @@ def safe_remove_patched_dir(path: str):
             return
         except PermissionError:
             time.sleep(0.3)
+        except OSError:
+            if ignore_locked:
+                return
+            raise
     # If another process still holds a handle on the empty root dir, leave the empty dir to be reused.
 
 
@@ -195,6 +240,13 @@ def create_junction(dst_dir: str, target_dir: str):
 
 
 def link_or_copy_file(src_file: str, dst_file: str, link_mode: bool) -> str:
+    if os.path.exists(dst_file):
+        try:
+            if os.path.samefile(src_file, dst_file):
+                return "hardlink"
+        except OSError:
+            pass
+        os.unlink(dst_file)
     if link_mode:
         try:
             os.link(src_file, dst_file)
@@ -430,7 +482,8 @@ def _patch_fast_custom_provider(modified: str, rel_path: str, stats: dict) -> st
     return modified
 
 
-def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
+def patch_webview_js(rel_path: str, text: str, stats: dict, tweaks: set[str] | frozenset[str] | None = None) -> str:
+    tweaks = tweaks or set()
     modified = text
 
     if "serviceTierAccess" in modified:
@@ -504,7 +557,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m2.start()] + repl + modified[m2.end() :]
             stats["webview_exec_st"].append(rel_path)
 
-    if "ultraFullAccessConfirm" in modified:
+    if "ultra_fa_bypass" in tweaks and "ultraFullAccessConfirm" in modified:
         rx_ultra_fa = re.compile(
             rf'if\(!(?P<full>{IDENT})\|\|"ultra"!==(?P<next>{IDENT})\|\|"ultra"===(?P<prev>{IDENT})\)return (?P<ret>{IDENT}\({IDENT}\));'
         )
@@ -515,7 +568,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
         else:
             _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
 
-    if "3693343337" in modified:
+    if "persistent_mode" in tweaks and "3693343337" in modified:
         rx_pgate = re.compile(
             rf'(?P<lhs>{IDENT}=t\({IDENT}\.{IDENT}\))&&t\("search"==={IDENT}\?{IDENT}\.{IDENT}:{IDENT}\.{IDENT},"3693343337"\)'
         )
@@ -524,7 +577,7 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
             modified = modified[: m_pg.start()] + m_pg.group("lhs") + modified[m_pg.end() :]
             stats["webview_persistent_gate"].append(rel_path)
 
-    if 'has("persistent")' in modified:
+    if "persistent_mode" in tweaks and 'has("persistent")' in modified:
         rx_ptog = re.compile(
             rf'(checked:{IDENT}\.has\("persistent"\),disabled:{IDENT})\|\|!{IDENT}(?=,onChange:)'
         )
@@ -569,6 +622,95 @@ def patch_webview_js(rel_path: str, text: str, stats: dict) -> str:
                     + modified[m_ef.end() :]
                 )
                 stats["webview_doc_control_toggle"].append(rel_path)
+
+    if "no_instant_interrupt" in tweaks and '"1570710371"' in modified and '"instant_interrupt"' in modified:
+        rx_ii = re.compile(rf'return (?P<u>{IDENT})\.guardian_audio_transcription=!0')
+        m_ii = rx_ii.search(modified)
+        if m_ii:
+            u_var = m_ii.group("u")
+            repl = f'{u_var}.instant_interrupt=!1;return {u_var}.guardian_audio_transcription=!0'
+            modified = modified[: m_ii.start()] + repl + modified[m_ii.end() :]
+            stats["webview_no_instant_interrupt"].append(rel_path)
+
+    if "capacity_retry" in tweaks:
+        modified = _patch_capacity_auto_retry(modified, rel_path, stats)
+
+    return modified
+
+
+def _patch_capacity_auto_retry(modified: str, rel_path: str, stats: dict) -> str:
+    cap_re_js = r'/server_is_overloaded|selected model is at capacity|model is at capacity/i'
+
+    if "capacityErrorRetries" in modified:
+        rx_cap_delays = re.compile(
+            rf'(?P<delays>\[\d+(?:,\d+)+\])'
+            rf'(?P<mid>,{IDENT}=\(0,{IDENT}\.Q8\)\({IDENT}\.u,\({IDENT},{IDENT},\{{get:(?P<get>{IDENT}),scope:{IDENT}\}}\)=>{IDENT}\.derived\$\(null,\(\)=>\{{if\()'
+            rf'(?P<chk>\(0,{IDENT}\.JF\)\((?P=get)\({IDENT}\.{IDENT},{IDENT}\.hostId\),"capacityErrorRetries"\))'
+            rf'(?P<ret>\)return null;)'
+        )
+        m_cd = rx_cap_delays.search(modified)
+        if m_cd:
+            repl = f'[5,15,30,60,120,300]{m_cd.group("mid")}!{m_cd.group("chk")}{m_cd.group("ret")}'
+            modified = modified[: m_cd.start()] + repl + modified[m_cd.end() :]
+            stats["webview_capacity_retry_delay"].append(rel_path)
+
+    if "2899820207" in modified:
+        rx_cap_gate = re.compile(
+            rf'(?P<lhs>{IDENT})=\(0,{IDENT}\.L7\)\(\(0,{IDENT}\.WT\)\({IDENT}\.JW,"2899820207"\)\)'
+        )
+        m_cg = rx_cap_gate.search(modified)
+        if m_cg:
+            modified = modified[: m_cg.start()] + f'{m_cg.group("lhs")}=!0' + modified[m_cg.end() :]
+            stats["webview_capacity_retry_gate"].append(rel_path)
+
+    if "policyCapacityUnavailable" in modified:
+        changed_norm = False
+        rx_ag = re.compile(
+            rf'(?P<lhs>{IDENT}=\(0,{IDENT}\.Q8\)\({IDENT}\.u,\({IDENT},{IDENT},\{{get:(?P<get>{IDENT})\}}\)=>{IDENT}\.derived\$\(null,\(\)=>)'
+            rf'(?P<expr>(?P=get)\({IDENT},{IDENT}\)\?\.error\?\?null)'
+            rf'(?P<tail>\),\{{owner:{IDENT}\}}\))'
+        )
+        m_ag = rx_ag.search(modified)
+        if m_ag:
+            repl = (
+                f'{m_ag.group("lhs")}'
+                f'{{let _e={m_ag.group("expr")};'
+                f'return _e&&"serverOverloaded"!==_e.codexErrorInfo&&{cap_re_js}.test(_e.message||"")'
+                f'?{{..._e,codexErrorInfo:"serverOverloaded"}}:_e}}'
+                f'{m_ag.group("tail")}'
+            )
+            modified = modified[: m_ag.start()] + repl + modified[m_ag.end() :]
+            changed_norm = True
+
+        rx_syserr = re.compile(
+            rf'(?P<head>let\{{error:(?P<err>{IDENT})\}}={IDENT};if\("failed"==={IDENT}\.status&&null!=(?P=err)'
+            rf'&&!{IDENT}\.items\.some\({IDENT}=>"error"==={IDENT}\.type&&!{IDENT}\.willRetry\)'
+            rf'&&{IDENT}\?\.fits\(\[(?P=err)\.message,(?P=err)\.additionalDetails\]\)!==!1\)'
+            rf'\{{let\{{additionalDetails:{IDENT},codexErrorInfo:(?P<info>{IDENT})\}}=(?P=err),{IDENT}={IDENT}\((?P=err)\);)'
+        )
+        m_se = rx_syserr.search(modified)
+        if m_se:
+            err_v, info_v = m_se.group("err"), m_se.group("info")
+            repl = (
+                f'{m_se.group("head")}'
+                f'if("serverOverloaded"!=={info_v}&&{cap_re_js}.test({err_v}.message||"")){info_v}="serverOverloaded";'
+            )
+            modified = modified[: m_se.start()] + repl + modified[m_se.end() :]
+            changed_norm = True
+
+        rx_liveerr = re.compile(
+            rf'(?P<head>case"error":\{{let\{{error:(?P<err>{IDENT}),willRetry:{IDENT},turnId:(?P<tid>{IDENT})\}}={IDENT}\.params;'
+            rf'[^}}]+\{{let (?P=tid)={IDENT}\(\);[^}}]+errorInfo:)(?P=err)\.codexErrorInfo'
+        )
+        m_le = rx_liveerr.search(modified)
+        if m_le:
+            err_v = m_le.group("err")
+            repl = f'{m_le.group("head")}({cap_re_js}.test({err_v}.message||"")?"serverOverloaded":{err_v}.codexErrorInfo)'
+            modified = modified[: m_le.start()] + repl + modified[m_le.end() :]
+            changed_norm = True
+
+        if changed_norm:
+            stats["webview_capacity_error_norm"].append(rel_path)
 
     return modified
 
@@ -603,78 +745,34 @@ def patch_app_js(rel_path: str, text: str, stats: dict) -> str:
             )
             modified = modified[: m2.start()] + repl + modified[m2.end() :]
             stats["app_exec_st"].append(rel_path)
-    if "ultraFullAccessConfirm" in modified:
-        rx_ultra_fa = re.compile(
-            rf'if\(!(?P<full>{IDENT})\|\|"ultra"!==(?P<next>{IDENT})\|\|"ultra"===(?P<prev>{IDENT})\)return (?P<ret>{IDENT}\({IDENT}\));'
-        )
-        m_ufa = rx_ultra_fa.search(modified)
-        if m_ufa:
-            modified = modified[: m_ufa.start()] + f'return {m_ufa.group("ret")};' + modified[m_ufa.end() :]
-            stats["webview_ultra_fa_bypass"].append(rel_path)
-        else:
-            _log_sync(f"WARN: optional ultraFullAccessConfirm bypass pattern did not match in {rel_path}")
-
-    if "3693343337" in modified:
-        rx_pgate = re.compile(
-            rf'(?P<lhs>{IDENT}=t\({IDENT}\.{IDENT}\))&&t\("search"==={IDENT}\?{IDENT}\.{IDENT}:{IDENT}\.{IDENT},"3693343337"\)'
-        )
-        m_pg = rx_pgate.search(modified)
-        if m_pg:
-            modified = modified[: m_pg.start()] + m_pg.group("lhs") + modified[m_pg.end() :]
-            stats["webview_persistent_gate"].append(rel_path)
-
-    if 'has("persistent")' in modified:
-        rx_ptog = re.compile(
-            rf'(checked:{IDENT}\.has\("persistent"\),disabled:{IDENT})\|\|!{IDENT}(?=,onChange:)'
-        )
-        m_pt = rx_ptog.search(modified)
-        if m_pt:
-            modified = modified[: m_pt.start()] + m_pt.group(1) + modified[m_pt.end() :]
-            stats["webview_persistent_toggle"].append(rel_path)
-
-    if '"connector_openai_codex_document_control"' in modified:
-        m_req = re.search(rf'({IDENT})\("HUHI"\)', modified)
-        m_doc = re.search(rf'({IDENT})="connector_openai_codex_document_control"', modified)
-        m_et = re.search(rf'\{{data:({IDENT})\}}=\(0,({IDENT})\._U\)\({IDENT}\.lb,({IDENT})\);', modified)
-        if m_req and m_doc and m_et:
-            req_fn = m_req.group(1)
-            doc_var = m_doc.group(1)
-            et_var, fo2r_var, host_var = m_et.groups()
-            m_memo = re.search(
-                rf'({IDENT})\[\d+\]!=={re.escape(host_var)}\?\(({IDENT})=\{{hostId:{re.escape(host_var)}\}},[^)]+\):\2=\1\[\d+\];',
-                modified[m_et.end() : m_et.end() + 400],
-            )
-            m_ef = re.search(
-                rf'({IDENT})=({re.escape(et_var)})\?\.find\(({IDENT})\)\?\.isEnabled\?\?!0(?=[,;])',
-                modified,
-            )
-            if m_memo and m_ef and m_doc.end() < m_et.start() and m_et.end() + m_memo.end() <= m_ef.start():
-                s_var = m_memo.group(2)
-                ef_var, _, find_fn = m_ef.groups()
-                memo_abs_end = m_et.end() + m_memo.end()
-                doc_repl = f'{doc_var}="connector_openai_codex_document_control",_b81s={req_fn}("B81s")'
-                hook_ins = f'let{{data:_docCfg}}=(0,{fo2r_var}._U)(_b81s.uV,{s_var});'
-                ef_repl = (
-                    f'{ef_var}={et_var}?.find({find_fn})?.isEnabled'
-                    f'??_docCfg?.config?.apps?.[{doc_var}]?.enabled??!0'
-                )
-                modified = (
-                    modified[: m_doc.start()]
-                    + doc_repl
-                    + modified[m_doc.end() : memo_abs_end]
-                    + hook_ins
-                    + modified[memo_abs_end : m_ef.start()]
-                    + ef_repl
-                    + modified[m_ef.end() :]
-                )
-                stats["webview_doc_control_toggle"].append(rel_path)
-
     return modified
 
 
-def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False, drop_files=None, patch_json_cache=None):
+def _active_asar_tokens(tweaks: set[str] | frozenset[str] | None = None) -> tuple[bytes, ...]:
+    tokens = [
+        b"serviceTierAccess",
+        b"Failed to read service tier",
+        b"readServiceTier(",
+        b"amazonBedrock",
+        b'"connector_openai_codex_document_control"',
+    ]
+    for tw in tweaks or ():
+        tokens.extend(TWEAK_TOKENS.get(tw, ()))
+    return tuple(tokens)
+
+
+def stream_patch_asar(
+    src_asar: str,
+    dst_asar: str,
+    transform_fn,
+    dry_run=False,
+    drop_files=None,
+    patch_json_cache=None,
+    tokens: tuple[bytes, ...] | None = None,
+):
     """Stream directly from read-only Store ASAR into dst_asar, patching matched JS & integrity."""
     drop_files = set(drop_files or [])
+    match_tokens = tokens if tokens is not None else _active_asar_tokens(ALL_TWEAKS)
     hdr, data_base, old_hash = read_asar_header(src_asar)
     replacements = {}
 
@@ -691,18 +789,7 @@ def stream_patch_asar(src_asar: str, dst_asar: str, transform_fn, dry_run=False,
                 elif not v.get("unpacked") and "link" not in v and p.endswith(".js"):
                     src_f.seek(data_base + int(v["offset"]))
                     raw = src_f.read(int(v["size"]))
-                    if any(
-                        tok in raw
-                        for tok in (
-                            b"serviceTierAccess",
-                            b"Failed to read service tier",
-                            b"readServiceTier(",
-                            b"ultraFullAccessConfirm",
-                            b"3693343337",
-                            b'has("persistent")',
-                            b'"connector_openai_codex_document_control"',
-                        )
-                    ):
+                    if any(tok in raw for tok in match_tokens):
                         txt = raw.decode("utf-8")
                         new_txt = transform_fn(p, txt)
                         if new_txt != txt:
@@ -927,7 +1014,10 @@ def _apply_model_specific_overrides(m: dict) -> bool:
 
 
 def _sync_provider_models_into_catalog(
-    obj: dict, provider_ids: list[str], builtin_slugs: set[str] | None = None
+    obj: dict,
+    provider_ids: list[str],
+    builtin_slugs: set[str] | None = None,
+    apply_model_overrides: bool = False,
 ) -> tuple[int, int, list[str]]:
     """Sync GPT-family models from active provider /v1/models (showing only upstream-supported models)."""
     models = obj.get("models", [])
@@ -942,7 +1032,7 @@ def _sync_provider_models_into_catalog(
             if str(slug).lower().startswith("gpt-") and m.get("visibility") != "list":
                 m["visibility"] = "list"
                 changed_vis += 1
-            if _apply_model_specific_overrides(m):
+            if apply_model_overrides and _apply_model_specific_overrides(m):
                 changed_vis += 1
             kept.append(m)
         elif m.get("visibility") == "list":
@@ -953,7 +1043,7 @@ def _sync_provider_models_into_catalog(
             else:
                 removed += 1
         else:
-            if _apply_model_specific_overrides(m):
+            if apply_model_overrides and _apply_model_specific_overrides(m):
                 changed_vis += 1
             kept.append(m)
     models = kept
@@ -971,7 +1061,8 @@ def _sync_provider_models_into_catalog(
         tpl["display_name"] = _format_display_name(mid)
         tpl["visibility"] = "list"
         tpl["priority"] = 0
-        _apply_model_specific_overrides(tpl)
+        if apply_model_overrides:
+            _apply_model_specific_overrides(tpl)
         models.insert(0, tpl)
         existing.add(mid)
         added_slugs.append(mid)
@@ -996,7 +1087,9 @@ def _read_embedded_model_slugs(codex_exe: str) -> set[str]:
         return set()
 
 
-def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -> int:
+def sync_provider_models_to_catalog(
+    catalog_path: str, max_age_sec: int = 900, apply_model_overrides: bool = False
+) -> int:
     """Periodically sync GPT models from active provider /v1/models into models_catalog_ultrafast.json."""
     if not os.path.isfile(catalog_path):
         return 0
@@ -1022,7 +1115,12 @@ def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -
     try:
         obj = json.load(open(catalog_path, encoding="utf-8"))
         builtin_slugs = _read_embedded_model_slugs(os.path.join(DST_ROOT, "resources", "codex.exe"))
-        added, removed, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, builtin_slugs=builtin_slugs)
+        added, removed, added_slugs = _sync_provider_models_into_catalog(
+            obj,
+            provider_ids,
+            builtin_slugs=builtin_slugs,
+            apply_model_overrides=apply_model_overrides,
+        )
         provider_set = set(provider_ids)
         new_synced = sorted((prev_synced & provider_set) | set(added_slugs))
         try:
@@ -1040,7 +1138,12 @@ def sync_provider_models_to_catalog(catalog_path: str, max_age_sec: int = 900) -
         return 0
 
 
-def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=False):
+def extract_and_write_ultrafast_catalog(
+    codex_exe: str, out_path: str, dry_run=False, tweaks: set[str] | frozenset[str] | None = None
+):
+    tweaks = tweaks or set()
+    apply_overrides = "persistent_mode" in tweaks
+    sync_upstream = "sync_upstream_models" in tweaks
     data = open(codex_exe, "rb").read()
     marker = data.find(b'"service_tiers"')
     if marker == -1:
@@ -1056,7 +1159,7 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
         else "The fastest available responses for latency-sensitive work"
     )
     for m in obj.get("models", []):
-        is_no_uf = str(m.get("slug", "")).lower() == "gpt-6.3-astra"
+        is_no_uf = apply_overrides and str(m.get("slug", "")).lower() == "gpt-6.3-astra"
         if not is_no_uf:
             tiers = m.get("service_tiers") or []
             if tiers and not any(t.get("id") == "ultrafast" for t in tiers):
@@ -1073,19 +1176,26 @@ def extract_and_write_ultrafast_catalog(codex_exe: str, out_path: str, dry_run=F
             if ast and "ultrafast" not in ast:
                 ast.append("ultrafast")
                 m["additional_speed_tiers"] = ast
-        _apply_model_specific_overrides(m)
+        if apply_overrides:
+            _apply_model_specific_overrides(m)
     if not dry_run:
-        base_url, token = _read_active_provider_endpoint()
-        if base_url:
-            provider_ids = _fetch_provider_model_ids(base_url, token)
-            if provider_ids:
-                builtin_slugs = {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")}
-                _, _, added_slugs = _sync_provider_models_into_catalog(obj, provider_ids, builtin_slugs=builtin_slugs)
-                try:
-                    with open(out_path + ".sync-stamp.json", "w", encoding="utf-8") as sf:
-                        json.dump({"base_url": base_url, "ts": time.time(), "count": len(provider_ids), "synced_slugs": sorted(added_slugs)}, sf)
-                except OSError:
-                    pass
+        if sync_upstream:
+            base_url, token = _read_active_provider_endpoint()
+            if base_url:
+                provider_ids = _fetch_provider_model_ids(base_url, token)
+                if provider_ids:
+                    builtin_slugs = {str(m.get("slug")) for m in obj.get("models", []) if m.get("slug")}
+                    _, _, added_slugs = _sync_provider_models_into_catalog(
+                        obj,
+                        provider_ids,
+                        builtin_slugs=builtin_slugs,
+                        apply_model_overrides=apply_overrides,
+                    )
+                    try:
+                        with open(out_path + ".sync-stamp.json", "w", encoding="utf-8") as sf:
+                            json.dump({"base_url": base_url, "ts": time.time(), "count": len(provider_ids), "synced_slugs": sorted(added_slugs)}, sf)
+                    except OSError:
+                        pass
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, ensure_ascii=False)
@@ -1120,31 +1230,56 @@ def _new_stats():
         "webview_persistent_gate": [],
         "webview_persistent_toggle": [],
         "webview_doc_control_toggle": [],
+        "webview_no_instant_interrupt": [],
+        "webview_capacity_retry_delay": [],
+        "webview_capacity_retry_gate": [],
+        "webview_capacity_error_norm": [],
         "app_saved_st": [],
         "app_exec_st": [],
     }
 
 
-def validate_store_build(src_app_dir: str, skip_catalog: bool = False):
+def _print_patch_stats(stats: dict, tweaks: set[str] | frozenset[str] | None = None):
+    tweaks = tweaks or set()
+    for k, v in stats.items():
+        tw = STAT_TO_TWEAK.get(k)
+        if tw and tw not in tweaks:
+            print(f"    {k}: disabled (opt-in via {TWEAK_FLAGS[tw]})")
+        else:
+            print(f"    {k}: {len(v)}")
+
+
+def validate_store_build(
+    src_app_dir: str, skip_catalog: bool = False, tweaks: set[str] | frozenset[str] | None = None
+):
     """Fail-closed dry-run validation before modifying any existing patched installation."""
+    tweaks = tweaks or set()
     src_res = os.path.join(src_app_dir, "resources")
     has_split = os.path.isfile(os.path.join(src_res, "webview.asar"))
     stats = _new_stats()
+    tokens = _active_asar_tokens(tweaks)
 
     w_cnt = 0
     if has_split:
         _, _, w_cnt = stream_patch_asar(
-            os.path.join(src_res, "webview.asar"), "", lambda p, txt: patch_webview_js(p, txt, stats), dry_run=True
+            os.path.join(src_res, "webview.asar"),
+            "",
+            lambda p, txt: patch_webview_js(p, txt, stats, tweaks=tweaks),
+            dry_run=True,
+            tokens=tokens,
         )
     _, _, a_cnt = stream_patch_asar(
         os.path.join(src_res, "app.asar"),
         "",
-        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats),
+        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats, tweaks=tweaks),
         dry_run=True,
+        tokens=tokens,
     )
     cat_info = None
     if not skip_catalog:
-        cat_info = extract_and_write_ultrafast_catalog(os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=True)
+        cat_info = extract_and_write_ultrafast_catalog(
+            os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=True, tweaks=tweaks
+        )
 
     ok = (
         len(stats["webview_fast_ui"]) > 0
@@ -1158,11 +1293,20 @@ def validate_store_build(src_app_dir: str, skip_catalog: bool = False):
     return has_split, w_cnt, a_cnt, cat_info, stats
 
 
-def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_name: str, link_mode: bool, skip_catalog: bool):
+def build_patched_copy(
+    pkg_full: str,
+    store_root: str,
+    src_app_dir: str,
+    exe_name: str,
+    link_mode: bool,
+    skip_catalog: bool,
+    tweaks: set[str] | frozenset[str] | None = None,
+):
     """Build or rebuild DST_ROOT using Junctions + HardLinks (or full copy) + patched 3 files."""
+    tweaks = set(tweaks or ())
     t0 = time.time()
     # Validate first (fail-closed) BEFORE touching existing patched dir!
-    has_split, _, _, _, _ = validate_store_build(src_app_dir, skip_catalog=skip_catalog)
+    has_split, _, _, _, _ = validate_store_build(src_app_dir, skip_catalog=skip_catalog, tweaks=tweaks)
 
     print(f"[2] Stopping running {exe_name} processes...")
     subprocess.run(
@@ -1174,7 +1318,11 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
 
     print(f"[3] Preparing {DST_ROOT} (mode={'Junction+HardLink' if link_mode else 'FullCopy'})...")
     if os.path.exists(DST_ROOT):
-        safe_remove_patched_dir(DST_ROOT)
+        try:
+            safe_remove_patched_dir(DST_ROOT)
+        except PermissionError:
+            _log_sync("WARN: WindowsApps hardlink ACL prevented full delete; updating patched dir in-place")
+            safe_remove_patched_dir(DST_ROOT, ignore_locked=True)
     os.makedirs(DST_ROOT, exist_ok=True)
     dst_res = os.path.join(DST_ROOT, "resources")
     os.makedirs(dst_res, exist_ok=True)
@@ -1230,6 +1378,7 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
 
     stats = _new_stats()
     hash_updates = []
+    tokens = _active_asar_tokens(tweaks)
 
     if has_split:
         print("[4] Streaming & patching webview.asar directly from Store...")
@@ -1237,7 +1386,8 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
         w_old, w_new, w_cnt = stream_patch_asar(
             os.path.join(src_res, "webview.asar"),
             os.path.join(dst_res, "webview.asar"),
-            lambda p, txt: patch_webview_js(p, txt, stats),
+            lambda p, txt: patch_webview_js(p, txt, stats, tweaks=tweaks),
+            tokens=tokens,
         )
         print(f"    webview.asar built in {time.time() - t1:.2f}s ({w_cnt} files modified)")
         hash_updates.append(("webview.asar", w_old, w_new))
@@ -1247,16 +1397,16 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
     a_old, a_new, a_cnt = stream_patch_asar(
         os.path.join(src_res, "app.asar"),
         os.path.join(dst_res, "app.asar"),
-        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats),
+        lambda p, txt: patch_app_js(p, txt, stats) if has_split else patch_webview_js(p, patch_app_js(p, txt, stats), stats, tweaks=tweaks),
         drop_files=[".vite/build/app-server-host.js.owl-cjs-cache"],
         patch_json_cache=[".vite/build/app-server-host.js"],
+        tokens=tokens,
     )
     print(f"    app.asar built in {time.time() - t2:.2f}s ({a_cnt} files modified)")
     hash_updates.append(("app.asar", a_old, a_new))
 
     print("[6] Patch summary:")
-    for k, v in stats.items():
-        print(f"    {k}: {len(v)}")
+    _print_patch_stats(stats, tweaks)
 
     exe_path = os.path.join(DST_ROOT, exe_name)
     print(f"[7] Updating embedded ASAR SHA-256 hashes in {exe_name}...")
@@ -1264,7 +1414,7 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
 
     if not skip_catalog:
         total_m, added_m = extract_and_write_ultrafast_catalog(
-            os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=False
+            os.path.join(src_res, "codex.exe"), CATALOG_OUT, dry_run=False, tweaks=tweaks
         )
         print(f"[8] Updated Ultrafast catalog: {CATALOG_OUT} ({total_m} models, {added_m} updated)")
 
@@ -1273,30 +1423,41 @@ def build_patched_copy(pkg_full: str, store_root: str, src_app_dir: str, exe_nam
         "store_root": store_root,
         "exe_name": exe_name,
         "link_mode": link_mode,
+        "tweaks": sorted(tweaks),
         "patched_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     with open(os.path.join(DST_ROOT, SYNC_META_FILE), "w", encoding="utf-8") as mf:
         json.dump(meta, mf, indent=2)
 
-    create_auto_sync_shortcut(exe_path)
+    create_auto_sync_shortcut(exe_path, tweaks=tweaks)
     print(f"\nDONE in {time.time() - t0:.2f}s! Patched app: {exe_path}")
     return exe_path
 
 
-def create_auto_sync_shortcut(exe_path: str):
+def _format_tweak_flags(tweaks: set[str] | frozenset[str] | None = None) -> list[str]:
+    tweaks = set(tweaks or ())
+    if not tweaks:
+        return []
+    if tweaks >= ALL_TWEAKS:
+        return ["--all-tweaks"]
+    return [TWEAK_FLAGS[k] for k in sorted(tweaks) if k in TWEAK_FLAGS]
+
+
+def create_auto_sync_shortcut(exe_path: str, tweaks: set[str] | frozenset[str] | None = None):
     """Create Desktop shortcut pointing to pythonw.exe --launch (auto-sync on Store update)."""
     script_abs = os.path.abspath(__file__)
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.isfile(pythonw):
         pythonw = sys.executable
 
+    launch_args = " ".join(["--launch", *_format_tweak_flags(tweaks)])
     ps = (
         "$desk = [Environment]::GetFolderPath('Desktop'); "
         "$lnk = Join-Path $desk 'ChatGPT Codex (Patched).lnk'; "
         "$ws = New-Object -ComObject WScript.Shell; "
         "$s = $ws.CreateShortcut($lnk); "
         f"$s.TargetPath = '{pythonw}'; "
-        f"$s.Arguments = '\"{script_abs}\" --launch'; "
+        f"$s.Arguments = '\"{script_abs}\" {launch_args}'; "
         f"$s.WorkingDirectory = '{os.path.dirname(DST_ROOT)}'; "
         f"$s.IconLocation = '{exe_path},0'; "
         "$s.Description = 'ChatGPT Codex (Auto-Sync Patched Fast + Ultrafast)'; "
@@ -1410,12 +1571,18 @@ def ensure_ultrafast_config():
             pass
 
 
-def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list):
+def launch_with_auto_sync(
+    link_mode: bool,
+    skip_catalog: bool,
+    extra_args: list,
+    tweaks: set[str] | frozenset[str] | None = None,
+):
     """Fast-path launch: sync only when Microsoft Store package version changed."""
     pkg_full, store_root = detect_store_package()
     meta_path = os.path.join(DST_ROOT, SYNC_META_FILE)
     needs_sync = True
     exe_name = "ChatGPT.exe"
+    meta = {}
 
     if os.path.isfile(meta_path):
         try:
@@ -1427,16 +1594,23 @@ def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list)
         except Exception:
             needs_sync = True
 
+    active_tweaks = set(tweaks) if tweaks else set(meta.get("tweaks") or ())
+
     if needs_sync:
         _log_sync(f"Store version change detected -> syncing to {pkg_full} ({store_root})")
         src_app_dir, exe_name = resolve_app_dir(store_root)
-        exe_path = build_patched_copy(pkg_full, store_root, src_app_dir, exe_name, link_mode, skip_catalog)
+        exe_path = build_patched_copy(
+            pkg_full, store_root, src_app_dir, exe_name, link_mode, skip_catalog, tweaks=active_tweaks
+        )
         _log_sync(f"Auto-sync complete -> {pkg_full}")
     else:
         exe_path = os.path.join(DST_ROOT, exe_name)
 
     if not skip_catalog:
-        sync_provider_models_to_catalog(CATALOG_OUT)
+        if "sync_upstream_models" in active_tweaks:
+            sync_provider_models_to_catalog(
+                CATALOG_OUT, apply_model_overrides=("persistent_mode" in active_tweaks)
+            )
         ensure_ultrafast_config()
 
     # Spawn detached so launcher exits immediately
@@ -1450,6 +1624,16 @@ def launch_with_auto_sync(link_mode: bool, skip_catalog: bool, extra_args: list)
     )
 
 
+def _resolve_tweaks(args) -> set[str]:
+    if args.all_tweaks:
+        return set(ALL_TWEAKS)
+    selected = set()
+    for key in TWEAK_FLAGS:
+        if getattr(args, key, False):
+            selected.add(key)
+    return selected
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Space-saving (Junction+HardLink) & auto-syncing patcher for Store ChatGPT/Codex"
@@ -1459,13 +1643,50 @@ def main():
     ap.add_argument("--copy-all", action="store_true", help="Copy all files instead of Junction+HardLink")
     ap.add_argument("--skip-catalog", action="store_true", help="Do not generate models_catalog_ultrafast.json")
     ap.add_argument("--launch", action="store_true", help="Auto-sync if Store updated, then launch patched app")
+    ap.add_argument("--all-tweaks", action="store_true", help="Enable all optional QoL/relay tweaks below")
+    ap.add_argument(
+        "--bypass-ultra-confirm",
+        dest="ultra_fa_bypass",
+        action="store_true",
+        help="Optional: bypass ultraFullAccessConfirm modal under Full access",
+    )
+    ap.add_argument(
+        "--unlock-persistent",
+        dest="persistent_mode",
+        action="store_true",
+        help="Optional: unlock Settings Persistent mode toggle + gpt-6.3-astra overrides",
+    )
+    ap.add_argument(
+        "--sync-upstream-models",
+        dest="sync_upstream_models",
+        action="store_true",
+        help="Optional: sync GPT models from active provider /v1/models into catalog",
+    )
+    ap.add_argument(
+        "--no-instant-interrupt",
+        dest="no_instant_interrupt",
+        action="store_true",
+        help="Optional: force instant_interrupt=false in webview",
+    )
+    ap.add_argument(
+        "--capacity-retry",
+        dest="capacity_retry",
+        action="store_true",
+        help="Optional: enable capacityErrorRetries backoff & serverOverloaded error normalization",
+    )
     args, unknown = ap.parse_known_args()
 
     link_mode = not args.copy_all
+    tweaks = _resolve_tweaks(args)
 
     if args.launch:
         try:
-            launch_with_auto_sync(link_mode=link_mode, skip_catalog=args.skip_catalog, extra_args=unknown)
+            launch_with_auto_sync(
+                link_mode=link_mode,
+                skip_catalog=args.skip_catalog,
+                extra_args=unknown,
+                tweaks=tweaks,
+            )
         except Exception as exc:
             _log_sync(f"ERROR during auto-sync launch: {exc}")
             # Graceful fallback: offer to launch the official Store app directly so the user isn't blocked
@@ -1506,20 +1727,30 @@ def main():
     print(f"    App dir: {src_app_dir} ({exe_name})")
 
     if args.dry_run:
-        has_split, w_cnt, a_cnt, cat_info, stats = validate_store_build(src_app_dir, skip_catalog=args.skip_catalog)
+        has_split, w_cnt, a_cnt, cat_info, stats = validate_store_build(
+            src_app_dir, skip_catalog=args.skip_catalog, tweaks=tweaks
+        )
         print(f"    Layout: {'split (app.asar + webview.asar)' if has_split else 'single (app.asar)'}")
         if has_split:
             print(f"    webview.asar candidate modified files: {w_cnt}")
         print(f"    app.asar candidate modified files: {a_cnt}")
         if cat_info:
             print(f"    Embedded models.json: {cat_info[0]} models ({cat_info[1]} eligible for ultrafast)")
+        print(f"    Optional tweaks: {', '.join(_format_tweak_flags(tweaks)) or 'none (core only)'}")
         print("[2] Patch target counts:")
-        for k, v in stats.items():
-            print(f"    {k}: {len(v)}")
+        _print_patch_stats(stats, tweaks)
         print(f"\nDRY-RUN OK in {time.time() - t0:.2f}s.")
         return
 
-    build_patched_copy(pkg_full, store_root, src_app_dir, exe_name, link_mode=link_mode, skip_catalog=args.skip_catalog)
+    build_patched_copy(
+        pkg_full,
+        store_root,
+        src_app_dir,
+        exe_name,
+        link_mode=link_mode,
+        skip_catalog=args.skip_catalog,
+        tweaks=tweaks,
+    )
 
 
 if __name__ == "__main__":

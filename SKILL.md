@@ -26,15 +26,21 @@ description: >-
 
 1. **Split ASAR & Integrity**: Store `26.1123+` moves renderer assets into `resources\webview.asar`. `ChatGPT.exe` embeds SHA-256 header hashes for both `resources\app.asar` and `resources\webview.asar`, and each ASAR header stores per-file 4 MB block SHA-256 `integrity`.
 2. **JS Auth Gates Unlocked**:
-   - `webview.asar`: `ipV4` (`serviceTierAccess`, with `{fast: !0, ultrafast: !0}` fallback when `W6(g)` data is `null` in `26.1201+`), `PAzX` (`Failed to read service tier`), `G4w3` (`26.1201+` intermediate wrapper calling `mGK9.s` + `W6`), `mGK9` (null-account custom provider resolver), `400187.*.js` (`readServiceTier` + execution config `serviceTier`), `webview_ultra_fa_bypass` (bypasses the `ultraFullAccessConfirm` modal when switching to `Ultra` under `Full access`), `webview_persistent_gate` + `webview_persistent_toggle` (removes Statsig gate `3693343337` and signed-out `disabled` guard in Settings -> General so the user can toggle Persistent mode for `gpt-6.3-astra`), and `webview_doc_control_toggle` (reads effective config `B81s.uV` as fallback in Settings -> Computer Use so Microsoft Excel/Word document-control toggles reflect `[apps.connector_openai_codex_document_control].enabled` in signed-out API Key mode).
-   - `app.asar`: `.vite/build/app-server-host*.js` (including `26.1209+` content-hashed chunks like `app-server-host-240-<hash>.js`) (`readServiceTier` + execution config `serviceTier`), with stale `.owl-cjs-cache` entries cleared dynamically.
-3. **Ultrafast Model Catalog + Generic Provider Sync**: `codex.exe`'s embedded `models.json` only advertises `priority` (`Fast`). Extracting it to `~/.codex/models_catalog_ultrafast.json` with `ultrafast` added (excluding `gpt-6.3-astra`, which only advertises `priority`/Fast + `persistent`; with localized `zh` description when applicable) and referencing it via `model_catalog_json` enables `Ultrafast` in both UI and outbound requests without patching `codex.exe`. On build and periodically (15 min TTL) on `--launch`, `patch_codex_store.py` also queries the active `model_provider`'s `<base_url>/models` endpoint from `~/.codex/config.toml` (no hardcoded relay URL) and clones the best-matching GPT template for any newly added GPT-family models (e.g. `gpt-6.3-astra`).
+   - **Core (Always-On)**:
+     - `webview.asar`: `ipV4` (`serviceTierAccess`, with `{fast: !0, ultrafast: !0}` fallback when `W6(g)` data is `null` in `26.1201+`), `PAzX` (`Failed to read service tier`), `G4w3` (`26.1201+` intermediate wrapper calling `mGK9.s` + `W6`), `mGK9` (null-account custom provider resolver), `400187.*.js` (`readServiceTier` + execution config `serviceTier`), and `webview_doc_control_toggle` (reads effective config `B81s.uV` as fallback in Settings -> Computer Use so Microsoft Excel/Word document-control toggles reflect `[apps.connector_openai_codex_document_control].enabled` in signed-out API Key mode).
+     - `app.asar`: `.vite/build/app-server-host*.js` (including `26.1209+` content-hashed chunks like `app-server-host-240-<hash>.js`) (`readServiceTier` + execution config `serviceTier`), with stale `.owl-cjs-cache` entries cleared dynamically.
+   - **Optional Opt-In Tweaks** (disabled by default; enable individually or via `--all-tweaks`):
+     - `--bypass-ultra-confirm` (`webview_ultra_fa_bypass`): bypasses the `ultraFullAccessConfirm` modal when switching to `Ultra` under `Full access`.
+     - `--unlock-persistent` (`webview_persistent_gate` + `webview_persistent_toggle`): removes Statsig gate `3693343337` and signed-out `disabled` guard in Settings -> General so the user can toggle Persistent mode, and adds `persistent` effort / disables `ultrafast` for `gpt-6.3-astra`.
+     - `--no-instant-interrupt` (`webview_no_instant_interrupt`): forces `instant_interrupt = false` in webview feature flags.
+     - `--capacity-retry` (`webview_capacity_retry_delay` / `webview_capacity_retry_gate` / `webview_capacity_error_norm`): unlocks Statsig gate `2899820207`, enables `capacityErrorRetries` backoff (`[5,15,30,60,120,300]`), and normalizes `server_is_overloaded` / `at capacity` errors to `serverOverloaded` for auto-retry.
+3. **Ultrafast Model Catalog (+ Optional Upstream Sync)**: `codex.exe`'s embedded `models.json` only advertises `priority` (`Fast`). By default, `patch_codex_store.py` extracts it to `~/.codex/models_catalog_ultrafast.json` with `ultrafast` added (with localized `zh` description when applicable) and references it via `model_catalog_json` without patching `codex.exe`. With optional `--sync-upstream-models`, on build and periodically (15 min TTL) on `--launch`, it also queries the active `model_provider`'s `<base_url>/models` endpoint from `~/.codex/config.toml` (no hardcoded relay URL) to add new GPT-family models and align catalog visibility with upstream.
 4. **Space-Saving Link Layout (No Admin Required)**:
    - Untouched subdirectories (`locales`, `plugins`, `cua_node`, `app.asar.unpacked`, `skills`, `native`, `tectonic`, etc.) -> **NTFS Directory Junctions** (`mklink /J`, 0 extra bytes).
    - Untouched large binaries (`chrome.dll`, `codex.exe`, `codex-code-mode-host.exe`, `codex-windows-sandbox-service.exe`, etc.) -> **NTFS HardLinks** (`os.link`, 0 extra bytes; auto-fallback to copy for non-hardlinkable data files).
    - Only modified files (`ChatGPT.exe`, `resources\app.asar`, `resources\webview.asar`) + small non-hardlinkable data files take new space (**~424 MB** vs **~1.65 GB** full copy, saving **~1.22 GB / 74%**).
 5. **Auto-Sync on Store Update**:
-   - Desktop shortcut `ChatGPT Codex (Patched).lnk` invokes `pythonw.exe patch_codex_store.py --launch` (hidden, no console flash, keeps ChatGPT icon).
+   - Desktop shortcut `ChatGPT Codex (Patched).lnk` invokes `pythonw.exe patch_codex_store.py --launch` (preserving any opt-in tweak flags in both shortcut arguments and `.store-sync.json`, hidden, no console flash, keeps ChatGPT icon).
    - Checks installed Store `PackageFullName` via Windows Registry (`HKCU\...\AppModel\Repository\Packages`, ~3 ms) against `.store-sync.json`:
      - **Unchanged**: spawns `ChatGPT.exe` immediately.
      - **Store updated**: runs fail-closed dry-run validation first, then rebuilds junctions/hardlinks, streams & patches `webview.asar`/`app.asar`/`ChatGPT.exe`, updates `models_catalog_ultrafast.json` (~4 s total), logs to `%LOCALAPPDATA%\Programs\ChatGPT-Codex-Patched-sync.log`, and launches the updated app. On validation error, offers a Yes/No fallback prompt to launch the official Store `ChatGPT.exe` directly.
@@ -52,13 +58,20 @@ If `--dry-run` fails after a major Store update, inspect `webview.asar` / `app.a
 
 ### 2. Build Space-Saving Patched Copy & Auto-Sync Shortcut
 
-Run [patch_codex_store.py](./scripts/patch_codex_store.py):
+Run [patch_codex_store.py](./scripts/patch_codex_store.py) (core Fast/Ultrafast unlock + signed-out fixes only by default):
 
 ```powershell
 python "$env:USERPROFILE\.gemini\config\skills\codex-windows-fast-ultrafast-unlock\scripts\patch_codex_store.py"
 ```
 
-(Pass `--copy-all` only if a full copy without Junction/HardLink is explicitly needed.)
+Optional flags (pass individually or use `--all-tweaks` to enable all; chosen flags are persisted in `.store-sync.json` and the Desktop shortcut's `--launch` arguments):
+- `--bypass-ultra-confirm`: Skip the `ultraFullAccessConfirm` modal under `Full access`.
+- `--unlock-persistent`: Unlock Settings -> General `Persistent mode` toggle and `gpt-6.3-astra` overrides.
+- `--sync-upstream-models`: Sync GPT models from active `model_provider`'s `/v1/models` into `models_catalog_ultrafast.json`.
+- `--no-instant-interrupt`: Force `instant_interrupt = false`.
+- `--capacity-retry`: Enable `capacityErrorRetries` backoff (`[5,15,30,60,120,300]`) and normalize capacity errors to `serverOverloaded`.
+- `--all-tweaks`: Enable all five optional tweaks above.
+- `--copy-all`: Full copy fallback without Junction/HardLink.
 
 ### 3. Configure `~/.codex/config.toml`
 
@@ -94,6 +107,19 @@ python -c "import tomllib; tomllib.load(open(r'$env:USERPROFILE\.codex\config.to
    - Have the user launch via Desktop shortcut `ChatGPT Codex (Patched).lnk` on their interactive desktop (or if the agent launches it in a sandboxed terminal for automated CDP checks, **always** run `taskkill /F /IM ChatGPT.exe` immediately after verification so no hidden-desktop instance holds the single-instance lock).
    - Open bottom-right model picker -> click lightning Speed button -> confirm **标准 / 快速 / 超快** (`Standard / Fast / Ultrafast`) all render and clicking **超快** writes `service_tier = "ultrafast"` to `~/.codex/config.toml`.
    - Confirm `Test-Path "$env:USERPROFILE\.codex\auth.json"` is `False` and `(Get-AppxPackage OpenAI.Codex).SignatureKind` is `Store`.
+
+### 5. Ask User About Optional Extended Features
+
+After completing the core Fast/Ultrafast unlock and verification above, **explicitly ask the user** whether they want to enable any of the following optional extended features (all disabled by default):
+
+- **Bypass `Ultra` + `Full access` confirmation modal** (`--bypass-ultra-confirm`): Skip the `ultraFullAccessConfirm` prompt every time you switch to `Ultra` reasoning effort under `Full access`.
+- **Unlock `Persistent mode` toggle** (`--unlock-persistent`): Unlock the `Persistent mode` toggle in Settings -> General (and enable `persistent` / disable `ultrafast` overrides for `gpt-6.3-astra`).
+- **Sync upstream `/v1/models` into catalog** (`--sync-upstream-models`): Query the active `model_provider`'s `/v1/models` on build and `--launch` (15 min TTL) to add new upstream GPT models and align visibility with upstream.
+- **Disable `instant_interrupt`** (`--no-instant-interrupt`): Force `instant_interrupt = false` in webview feature flags.
+- **Capacity error auto-retry & backoff tuning** (`--capacity-retry`): Enable `capacityErrorRetries` backoff (`[5,15,30,60,120,300]`) and normalize `server_is_overloaded` / `at capacity` errors to `serverOverloaded` for auto-retry.
+- **Enable all of the above** (`--all-tweaks`).
+
+If the user opts into any of them, re-run `patch_codex_store.py` with the chosen flags (or `--all-tweaks`) to rebuild and persist them into `.store-sync.json` and `ChatGPT Codex (Patched).lnk`.
 
 ## Troubleshooting
 
