@@ -2,6 +2,14 @@
 
 解锁 Windows 版 ChatGPT / Codex 桌面端（Store `26.1123+`）在 **API 中转站** 模式下的 **Fast**（`priority`）与 **Ultrafast**（`ultrafast`）加速档位前端显示与后端功能。
 
+## 快速开始：发给 AI 一句话安装
+
+将下面这句话发给支持终端与文件操作的 AI Agent（推荐选用 **Gemini** 模型）即可：
+
+```text
+请帮我安装并使用这个 Skill：https://github.com/A-m-o-r-F-a-t-i/codex-windows-fast-ultrafast-unlock
+```
+
 ## 核心特点
 
 - **不改原包、零账号**：不改动 `WindowsApps` 原版安装包，无需登录 ChatGPT 账号或重新签名。

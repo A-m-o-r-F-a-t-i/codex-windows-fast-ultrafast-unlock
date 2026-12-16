@@ -3,6 +3,7 @@
 > 本仓库不使用 GitHub Releases 发行版形式，每次更新均记录于本文件中。
 
 - **2026-12-16**
+  - **AI 一键安装提示词与 `SKILL.md` 补全**：在 `README.md` 最前方新增极简的一句话 AI 安装提示词；在 `SKILL.md` 补齐永久目录安装与动态 `<SKILL_DIR>` 路径规则、环境与配置前置检查、`--store-root` / `--skip-catalog` 参数说明、非 GPT 与合并 `http_headers` 配置指引、零 Token `model/list` 校验说明，以及 CC Switch / SQLite 最近模型缓存排查项。
   - **核心解锁与可选增强解耦（默认纯洁，按需开启）**：`patch_codex_store.py` 默认仅执行 Fast / Ultrafast 核心解锁、非 GPT 模型兼容与无登录态稳定性修复；将屏蔽 `Ultra` 确认弹窗（`--bypass-ultra-confirm`）、解锁 `Persistent mode`（`--unlock-persistent`）、上游 `/v1/models` 模型同步（`--sync-upstream-models`）、强制关闭 `instant_interrupt`（`--no-instant-interrupt`）、容量错误自动重试与退避调优（`--capacity-retry`）改为显式可选参数（支持 `--all-tweaks` 一键全开），并自动持久化至 `.store-sync.json` 与桌面快捷方式 `--launch` 参数中。
   - **代码去重与重建加固**：清理 `patch_app_js` 中冗余的 webview 补丁重复代码；修复重建副本时因 WindowsApps 硬链接只读 ACL 触发 `PermissionError` 的问题（`safe_remove_patched_dir(..., ignore_locked=True)` 原地覆盖 + `link_or_copy_file` 硬链接复用）。
   - **文档结构整理**：精简 `README.md` 开头描述，将更新记录拆分为独立 [CHANGELOG.md](./CHANGELOG.md)，并在 `SKILL.md` 增加执行完成后的可选拓展功能询问流程。
